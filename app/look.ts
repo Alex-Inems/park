@@ -1,18 +1,10 @@
 import {
   BufferAttribute,
   BufferGeometry,
-  CircleGeometry,
   Color,
-  Group,
-  Matrix4,
-  Mesh,
-  MeshBasicMaterial,
   MeshPhysicalMaterial,
-  Quaternion,
-  SphereGeometry,
-  Vector3,
-  type Bone,
   type Material,
+  type Mesh,
   type MeshStandardMaterial,
   type Object3D,
   type SkinnedMesh,
@@ -167,15 +159,13 @@ export function applyLookColors(material: MeshStandardMaterial | MeshPhysicalMat
     return;
   }
   if (name === "Eye") {
-    material.color.setHex(0x0b0b0c);
-    material.roughness = 0.35;
-    material.metalness = 0;
-    material.envMapIntensity = 0.05;
-    material.emissive.setHex(0x000000);
-    material.emissiveIntensity = 0;
+    material.roughness = 0.06;
+    material.metalness = 0.08;
+    material.envMapIntensity = 1.15;
     if (isPhysical) {
-      physical.clearcoat = 0;
-      physical.sheen = 0;
+      physical.clearcoat = 1;
+      physical.clearcoatRoughness = 0.06;
+      physical.ior = 1.5;
     }
     return;
   }
@@ -268,215 +258,6 @@ function smoothSkinnedGeometry(geometry: BufferGeometry) {
   return out;
 }
 
-function materialName(mesh: Mesh) {
-  const material = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
-  return material?.name || "";
-}
-
-function isEyeMesh(mesh: Mesh) {
-  const mat = materialName(mesh);
-  if (mat === "Eye") return true;
-  if (!mesh.name.toLowerCase().includes("head")) return false;
-  const count = mesh.geometry.getAttribute("position")?.count ?? 0;
-  return mat === "Brown" && count >= 32 && count <= 192;
-}
-
-function worldPoints(mesh: Mesh) {
-  const pos = mesh.geometry.getAttribute("position");
-  const points: Vector3[] = [];
-  if (!pos) return points;
-  const vertex = new Vector3();
-  for (let i = 0; i < pos.count; i += 1) {
-    vertex.fromBufferAttribute(pos, i);
-    points.push(mesh.localToWorld(vertex.clone()));
-  }
-  return points;
-}
-
-function splitEyeClusters(points: Vector3[]) {
-  const mid = points.reduce((sum, point) => sum + point.x, 0) / points.length;
-  const left = points.filter((point) => point.x < mid);
-  const right = points.filter((point) => point.x >= mid);
-  if (left.length < 4 || right.length < 4) return null;
-  return [left, right];
-}
-
-function fitEyeOpening(points: Vector3[], outward: Vector3) {
-  const center = new Vector3();
-  for (const point of points) center.add(point);
-  center.multiplyScalar(1 / points.length);
-  const z = outward.clone().normalize();
-  const x = new Vector3(0, 1, 0).cross(z);
-  if (x.lengthSq() < 1e-10) x.set(1, 0, 0).cross(z);
-  x.normalize();
-  const y = new Vector3().crossVectors(z, x).normalize();
-  let rx = 0;
-  let ry = 0;
-  for (const point of points) {
-    const delta = point.clone().sub(center);
-    rx = Math.max(rx, Math.abs(delta.dot(x)));
-    ry = Math.max(ry, Math.abs(delta.dot(y)));
-  }
-  return { center, x, y, z, rx: Math.max(rx, 1e-6), ry: Math.max(ry, 1e-6) };
-}
-
-function makeEyeMaterials() {
-  const sclera = new MeshPhysicalMaterial({
-    name: "EyeSclera",
-    color: 0xf4f1ea,
-    roughness: 0.42,
-    metalness: 0,
-    sheen: 0.35,
-    sheenColor: new Color(0xffe8dc),
-    sheenRoughness: 0.7,
-    envMapIntensity: 0.28,
-  });
-  const iris = new MeshPhysicalMaterial({
-    name: "EyeIris",
-    color: 0x3c2718,
-    roughness: 0.38,
-    metalness: 0.04,
-    sheen: 0.2,
-    sheenColor: new Color(0x6a4428),
-    envMapIntensity: 0.22,
-  });
-  const pupil = new MeshPhysicalMaterial({
-    name: "EyePupil",
-    color: 0x050506,
-    roughness: 0.18,
-    metalness: 0,
-    envMapIntensity: 0.08,
-  });
-  const cornea = new MeshPhysicalMaterial({
-    name: "EyeCornea",
-    color: 0xd7eef8,
-    roughness: 0.03,
-    metalness: 0,
-    transparent: true,
-    opacity: 0.22,
-    transmission: 0.85,
-    thickness: 0.012,
-    ior: 1.38,
-    clearcoat: 1,
-    clearcoatRoughness: 0.03,
-    envMapIntensity: 1.35,
-    depthWrite: false,
-  });
-  const light = new MeshBasicMaterial({
-    name: "EyeCatchlight",
-    color: 0xffffff,
-    transparent: true,
-    opacity: 0.92,
-    depthWrite: false,
-  });
-  return { sclera, iris, pupil, cornea, light };
-}
-
-function buildEyeball(opening: ReturnType<typeof fitEyeOpening>, materials: ReturnType<typeof makeEyeMaterials>) {
-  const { rx, ry } = opening;
-  const radius = Math.max(rx, ry);
-  const eye = new Group();
-  eye.name = "HangoutEye";
-
-  const sclera = new Mesh(new SphereGeometry(1, 28, 20), materials.sclera);
-  sclera.scale.set(rx * 1.08, ry * 1.08, radius * 0.92);
-  sclera.position.z = -radius * 0.22;
-  sclera.castShadow = false;
-  sclera.receiveShadow = false;
-  eye.add(sclera);
-
-  const iris = new Mesh(new CircleGeometry(1, 32), materials.iris);
-  iris.scale.set(Math.min(rx, ry) * 0.72, Math.min(rx, ry) * 0.72, 1);
-  iris.position.z = radius * 0.52;
-  eye.add(iris);
-
-  const pupil = new Mesh(new CircleGeometry(1, 24), materials.pupil);
-  pupil.scale.set(Math.min(rx, ry) * 0.34, Math.min(rx, ry) * 0.34, 1);
-  pupil.position.z = radius * 0.56;
-  eye.add(pupil);
-
-  const corneaHold = new Group();
-  const cornea = new Mesh(new SphereGeometry(1, 28, 16, 0, Math.PI * 2, 0, Math.PI / 2), materials.cornea);
-  cornea.rotation.x = -Math.PI / 2;
-  corneaHold.add(cornea);
-  corneaHold.scale.set(rx * 1.04, ry * 1.04, radius * 0.7);
-  corneaHold.position.z = radius * 0.16;
-  corneaHold.renderOrder = 2;
-  eye.add(corneaHold);
-
-  const catchlight = new Mesh(new SphereGeometry(1, 10, 8), materials.light);
-  catchlight.scale.setScalar(Math.min(rx, ry) * 0.11);
-  catchlight.position.set(rx * 0.22, ry * 0.2, radius * 0.72);
-  catchlight.renderOrder = 3;
-  eye.add(catchlight);
-
-  return eye;
-}
-
-function attachCharacterEyes(root: Object3D) {
-  if (root.userData.hangoutEyes) return;
-  const eyeMeshes: Mesh[] = [];
-  root.traverse((child) => {
-    const mesh = child as Mesh;
-    if (mesh.isMesh && isEyeMesh(mesh)) eyeMeshes.push(mesh);
-  });
-  if (eyeMeshes.length === 0) return;
-
-  let headBone: Bone | undefined;
-  root.traverse((child) => {
-    const bone = child as Bone;
-    if (!headBone && bone.isBone && bone.name === "Head") headBone = bone;
-  });
-  const parent = headBone ?? eyeMeshes[0];
-  const points = eyeMeshes.flatMap((mesh) => worldPoints(mesh));
-  const clusters = splitEyeClusters(points);
-  if (!clusters) return;
-
-  const headCenter = new Vector3();
-  for (const point of points) headCenter.add(point);
-  headCenter.multiplyScalar(1 / points.length);
-  const clusterCenters = clusters.map((cluster) => {
-    const center = new Vector3();
-    for (const point of cluster) center.add(point);
-    return center.multiplyScalar(1 / cluster.length);
-  });
-  const ipd = clusterCenters[0].distanceTo(clusterCenters[1]);
-  const materials = makeEyeMaterials();
-  const basis = new Matrix4();
-  const worldQuat = new Quaternion();
-  const parentQuat = new Quaternion();
-  const parentScale = new Vector3();
-  parent.getWorldScale(parentScale);
-  const sx = Math.abs(parentScale.x) || 1;
-  const sy = Math.abs(parentScale.y) || 1;
-
-  for (const cluster of clusters) {
-    const center = new Vector3();
-    for (const point of cluster) center.add(point);
-    center.multiplyScalar(1 / cluster.length);
-    const outward = center.clone().sub(headCenter);
-    if (outward.lengthSq() < 1e-12) outward.set(0, 0, 1);
-    else outward.normalize();
-    const opening = fitEyeOpening(cluster, outward);
-    if (ipd > 0 && (opening.rx > ipd * 0.48 || opening.ry > ipd * 0.48)) continue;
-    const localOpening = {
-      ...opening,
-      rx: opening.rx / sx,
-      ry: opening.ry / sy,
-    };
-    const eyeball = buildEyeball(localOpening, materials);
-    parent.getWorldQuaternion(parentQuat);
-    basis.makeBasis(opening.x, opening.y, opening.z);
-    worldQuat.setFromRotationMatrix(basis);
-    eyeball.quaternion.copy(parentQuat.clone().invert().multiply(worldQuat));
-    eyeball.position.copy(parent.worldToLocal(opening.center.clone()));
-    parent.add(eyeball);
-  }
-
-  for (const mesh of eyeMeshes) mesh.visible = false;
-  root.userData.hangoutEyes = true;
-}
-
 export function prepareCharacter(root: Object3D) {
   root.traverse((child) => {
     const mesh = child as Mesh;
@@ -492,6 +273,4 @@ export function prepareCharacter(root: Object3D) {
     }
     mesh.userData.hangoutSmoothed = true;
   });
-  root.updateMatrixWorld(true);
-  attachCharacterEyes(root);
 }
