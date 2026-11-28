@@ -2,18 +2,47 @@
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type * as THREE from "three";
+import { CharacterStudio } from "./character-studio";
 import { connectRelay, PARK_ROOM, type NetPlayer, type NetState } from "./net";
+import { ALL_BODIES, GUY_BODIES, padLook as fitLook, retargetClips, rigIndexFromCodes } from "./chars";
+import { CLOTHES, HAIRS, SKINS, lookFromCodes, prepareCharacter, styleMaterial, type Look } from "./look";
+import {
+  applyMove,
+  buildWorldOctree,
+  JUMP_SPEED,
+  makePlayerCapsule,
+  PLAYER_HEIGHT,
+  PLAYER_RADIUS,
+  setCapsuleCrouch,
+  STEPS_PER_FRAME,
+  updatePlayer,
+  type Octree,
+} from "./game-spine";
+import {
+  CIVIC_PEOPLE,
+  CIVIC_RIDES,
+  currentBeat,
+  parkHour,
+  routeFor,
+  setDeskLandmark,
+  SHOW_ACTIONS,
+  SHOW_CASH,
+  SHOW_FIRST_PERSON,
+  SHOW_NPCS,
+  SHOW_QUESTS,
+  spotFor,
+  type Beat,
+  type CivicKind,
+} from "./park-life";
+
+const PARK_SCALE = 50;
+const PARK_RADIUS = 18 * PARK_SCALE;
+const PARK_WALK = 16.6 * PARK_SCALE;
+const CAM_DISTANCE = 27.4;
 
 type ViewMode = "first" | "third";
 
 type Pose = "idle" | "walk" | "run" | "play";
-
-type Look = {
-  skin: number;
-  hair: number;
-  cloth: number[];
-  police: boolean;
-};
 
 type Actor = {
   group: THREE.Group;
@@ -21,6 +50,8 @@ type Actor = {
   actions: Record<Pose, THREE.AnimationAction>;
   pose: Pose;
   role: "visitor" | "police" | "player";
+  civic: CivicKind | "player";
+  job: string;
   lines: string[];
   line: number;
   cooldown: number;
@@ -30,6 +61,7 @@ type Actor = {
   seated: boolean;
   voice: number;
   stagger: number;
+  groundY: number;
 };
 
 type Collider = {
@@ -44,8 +76,8 @@ type Collider = {
 };
 
 type Walker = Actor & {
-  route: Array<{ x: number; z: number }>;
-  index: number;
+  beats: Beat[];
+  slot: number;
   speed: number;
   pause: number;
   collider: Collider;
@@ -75,6 +107,7 @@ type Scooter = {
   index: number;
   speed: number;
   pause: number;
+  stopPause: number;
   stuck: number;
   side: number;
 };
@@ -146,6 +179,7 @@ type Remote = {
 type Session = {
   name: string;
   room: string;
+  look: number[];
 };
 
 const QUEST_LIST: Array<Omit<QuestView, "done">> = [
@@ -228,8 +262,12 @@ export default function ParkView() {
   const coarse = useMediaQuery("(pointer: coarse)");
   const narrow = useMediaQuery("(max-width: 639px)");
   const hint = notice ?? (coarse
-    ? "Stick moves. Drag looks. Hold Aim for over-the-shoulder. Open Bag for what you own."
-    : "Scroll or WASD moves · mouse looks · Space jumps · right mouse aims · E buys a scoop");
+    ? SHOW_ACTIONS
+      ? "Stick moves. Drag looks. Hold Aim for over-the-shoulder. Open Bag for what you own."
+      : "Stick moves. Drag looks."
+      : SHOW_ACTIONS
+      ? "Scroll or WASD moves · mouse looks · Space jumps · right mouse aims · E buys a scoop"
+      : "WASD moves · mouse looks");
   const questsDone = quests.filter((quest) => quest.done).length;
 
   const pushChat = (line: Omit<ChatLine, "key">) => {
@@ -262,7 +300,7 @@ export default function ParkView() {
   };
 
   useEffect(() => {
-    setQuestsOpen(!(coarse || narrow));
+    setQuestsOpen(SHOW_QUESTS && !(coarse || narrow));
     setChatOpen(!(coarse || narrow));
   }, [coarse, narrow]);
 
@@ -272,21 +310,6 @@ export default function ParkView() {
   }, [chat]);
 
   useEffect(() => {
-    let name = "";
-    try {
-      name = window.localStorage.getItem("hangout-name")?.trim().slice(0, 16) ?? "";
-    } catch {
-      /* ignore */
-    }
-    if (!name) {
-      name = `Guest ${Math.floor(Math.random() * 900) + 100}`;
-      try {
-        window.localStorage.setItem("hangout-name", name);
-      } catch {
-        /* ignore */
-      }
-    }
-    setSession({ name, room: PARK_ROOM });
     void fetch("/health")
       .then((response) => response.json())
       .then((info: { public?: string | null; lan?: string | null }) => {
@@ -299,7 +322,7 @@ export default function ParkView() {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.code === "KeyQ" && !event.repeat && !isTypingTarget(event.target)) setQuestsOpen((open) => !open);
+      if (SHOW_QUESTS && event.code === "KeyQ" && !event.repeat && !isTypingTarget(event.target)) setQuestsOpen((open) => !open);
       if (event.code === "Enter" && !event.repeat && !isTypingTarget(event.target) && session) {
         event.preventDefault();
         setChatOpen(true);
@@ -353,6 +376,21 @@ export default function ParkView() {
     action(controls);
   };
 
+  if (!session) {
+    return (
+      <CharacterStudio
+        onEnter={(name, look) => {
+          try {
+            window.localStorage.setItem("hangout-name", name);
+          } catch {
+            /* ignore */
+          }
+          setSession({ name, room: PARK_ROOM, look });
+        }}
+      />
+    );
+  }
+
   return (
     <>
       <div ref={hostRef} className="absolute inset-0" />
@@ -365,17 +403,21 @@ export default function ParkView() {
       )}
       <div className="pointer-events-none absolute inset-0 z-10 text-[#1e3328]">
         <div className="pointer-events-auto absolute top-[max(0.75rem,env(safe-area-inset-top))] left-[max(0.75rem,env(safe-area-inset-left))] w-[min(16.5rem,calc(100vw-8.5rem))] sm:w-60">
-          <button
-            type="button"
-            onClick={() => setQuestsOpen((open) => !open)}
-            className="min-h-11 rounded-full bg-white/90 px-3.5 text-sm font-semibold shadow-sm"
-          >
-            Quests {questsDone}/{quests.length}
-          </button>
-          <div className="mt-2 flex flex-wrap gap-2">
-            <p className="w-fit rounded-full bg-white/90 px-3 py-1.5 text-xs font-semibold shadow-sm">
-              Cash ${pocket.cash}
-            </p>
+          {SHOW_QUESTS && (
+            <button
+              type="button"
+              onClick={() => setQuestsOpen((open) => !open)}
+              className="min-h-11 rounded-full bg-white/90 px-3.5 text-sm font-semibold shadow-sm"
+            >
+              Quests {questsDone}/{quests.length}
+            </button>
+          )}
+          <div className={`flex flex-wrap gap-2 ${SHOW_QUESTS ? "mt-2" : ""}`}>
+            {SHOW_CASH && (
+              <p className="w-fit rounded-full bg-white/90 px-3 py-1.5 text-xs font-semibold shadow-sm">
+                Cash ${pocket.cash}
+              </p>
+            )}
             <button
               type="button"
               onClick={() => setBagOpen((open) => !open)}
@@ -428,7 +470,7 @@ export default function ParkView() {
               {parkUrl && <li className="text-xs break-all opacity-70">{parkUrl}</li>}
             </ul>
           )}
-          {questsOpen && (
+          {SHOW_QUESTS && questsOpen && (
             <ol className="mt-2 max-h-[min(52vh,24rem)] space-y-2 overflow-y-auto rounded-2xl bg-white/92 p-3 shadow-sm">
               {quests.map((quest) => (
                 <li key={quest.id} className={quest.done ? "opacity-55" : ""}>
@@ -451,17 +493,19 @@ export default function ParkView() {
             <span className="absolute top-1/2 left-1/2 h-1 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#1e3328]" />
           </div>
         )}
-        {questToast && (
+        {SHOW_QUESTS && questToast && (
           <p className="absolute top-[max(4.5rem,env(safe-area-inset-top))] left-1/2 w-[min(92vw,22rem)] -translate-x-1/2 rounded-full bg-[#1e3328] px-4 py-2 text-center text-sm font-semibold text-[#f7f1e4] shadow-sm">
             Quest complete: {questToast}
           </p>
         )}
         <div className="absolute top-0 right-0 left-[8.75rem] p-3 pt-[max(0.75rem,env(safe-area-inset-top))] pr-[max(0.75rem,env(safe-area-inset-right))] sm:left-auto">
           <div className="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto sm:justify-end">
-            <HudButton disabled={!ready} active={view === "first"} onClick={() => press((controls) => controls.setView("first"))}>
-              <span className="sm:hidden">First</span>
-              <span className="hidden sm:inline">First person</span>
-            </HudButton>
+            {SHOW_FIRST_PERSON && (
+              <HudButton disabled={!ready} active={view === "first"} onClick={() => press((controls) => controls.setView("first"))}>
+                <span className="sm:hidden">First</span>
+                <span className="hidden sm:inline">First person</span>
+              </HudButton>
+            )}
             <HudButton disabled={!ready} active={view === "third"} onClick={() => press((controls) => controls.setView("third"))}>
               <span className="sm:hidden">Third</span>
               <span className="hidden sm:inline">Third person</span>
@@ -469,24 +513,28 @@ export default function ParkView() {
             <HudButton disabled={!ready} active={audio === "on"} className="hidden sm:inline-flex" onClick={() => press((controls) => controls.toggleMusic())}>
               {audio === "muted" ? "Muted" : "Music"}
             </HudButton>
-            <HudButton disabled={!ready} active={sitting} className="hidden sm:inline-flex" onClick={() => press((controls) => controls.sit())}>
-              {sitting ? "Stand" : "Sit"}
-            </HudButton>
-            <HoldButton disabled={!ready} className="hidden sm:inline-flex" onHold={(down) => press((controls) => controls.setRun(down))}>
-              Sprint
-            </HoldButton>
-            <HudButton disabled={!ready} className="hidden sm:inline-flex" onClick={() => press((controls) => controls.jump())}>
-              Jump
-            </HudButton>
-            <HoldButton disabled={!ready} active={aiming} className="hidden sm:inline-flex" onHold={(down) => press((controls) => controls.setAim(down))}>
-              Aim
-            </HoldButton>
-            <HudButton disabled={!ready} className="hidden sm:inline-flex" onClick={() => press((controls) => controls.hit())}>
-              Hit
-            </HudButton>
-            <HudButton disabled={!ready} className="hidden sm:inline-flex" onClick={() => press((controls) => controls.wave())}>
-              Wave
-            </HudButton>
+            {SHOW_ACTIONS && (
+              <>
+                <HudButton disabled={!ready} active={sitting} className="hidden sm:inline-flex" onClick={() => press((controls) => controls.sit())}>
+                  {sitting ? "Stand" : "Sit"}
+                </HudButton>
+                <HoldButton disabled={!ready} className="hidden sm:inline-flex" onHold={(down) => press((controls) => controls.setRun(down))}>
+                  Sprint
+                </HoldButton>
+                <HudButton disabled={!ready} className="hidden sm:inline-flex" onClick={() => press((controls) => controls.jump())}>
+                  Jump
+                </HudButton>
+                <HoldButton disabled={!ready} active={aiming} className="hidden sm:inline-flex" onHold={(down) => press((controls) => controls.setAim(down))}>
+                  Aim
+                </HoldButton>
+                <HudButton disabled={!ready} className="hidden sm:inline-flex" onClick={() => press((controls) => controls.hit())}>
+                  Hit
+                </HudButton>
+                <HudButton disabled={!ready} className="hidden sm:inline-flex" onClick={() => press((controls) => controls.wave())}>
+                  Wave
+                </HudButton>
+              </>
+            )}
           </div>
         </div>
 
@@ -562,26 +610,28 @@ export default function ParkView() {
           ) : (
             <span />
           )}
-          <div className="ml-auto grid grid-cols-2 gap-2 sm:hidden">
-            <HoldButton disabled={!ready} onHold={(down) => press((controls) => controls.setRun(down))}>
-              Sprint
-            </HoldButton>
-            <HudButton disabled={!ready} onClick={() => press((controls) => controls.jump())}>
-              Jump
-            </HudButton>
-            <HoldButton disabled={!ready} active={aiming} onHold={(down) => press((controls) => controls.setAim(down))}>
-              Aim
-            </HoldButton>
-            <HudButton disabled={!ready} onClick={() => press((controls) => controls.hit())}>
-              Hit
-            </HudButton>
-            <HudButton disabled={!ready} active={sitting} onClick={() => press((controls) => controls.sit())}>
-              {sitting ? "Stand" : "Sit"}
-            </HudButton>
-            <HudButton disabled={!ready} onClick={() => press((controls) => controls.wave())}>
-              Wave
-            </HudButton>
-          </div>
+          {SHOW_ACTIONS && (
+            <div className="ml-auto grid grid-cols-2 gap-2 sm:hidden">
+              <HoldButton disabled={!ready} onHold={(down) => press((controls) => controls.setRun(down))}>
+                Sprint
+              </HoldButton>
+              <HudButton disabled={!ready} onClick={() => press((controls) => controls.jump())}>
+                Jump
+              </HudButton>
+              <HoldButton disabled={!ready} active={aiming} onHold={(down) => press((controls) => controls.setAim(down))}>
+                Aim
+              </HoldButton>
+              <HudButton disabled={!ready} onClick={() => press((controls) => controls.hit())}>
+                Hit
+              </HudButton>
+              <HudButton disabled={!ready} active={sitting} onClick={() => press((controls) => controls.sit())}>
+                {sitting ? "Stand" : "Sit"}
+              </HudButton>
+              <HudButton disabled={!ready} onClick={() => press((controls) => controls.wave())}>
+                Wave
+              </HudButton>
+            </div>
+          )}
         </div>
       </div>
     </>
@@ -747,11 +797,15 @@ async function mountPark(
   ]);
   const loader = new GLTFLoader();
   loader.setMeshoptDecoder(MeshoptDecoder);
-  const [maleGltf, femaleGltf] = await Promise.all([
-    loader.loadAsync("/models/chars/m_party.glb"),
-    loader.loadAsync("/models/chars/f_party.glb"),
-  ]);
-  const rigs = { male: maleGltf, female: femaleGltf };
+  const gltfs = await Promise.all(ALL_BODIES.map((body) => loader.loadAsync(body.file)));
+  const maleClips = gltfs[0].animations;
+  const femaleClips = gltfs[GUY_BODIES.length].animations;
+  const rigs: Rig[] = gltfs.map((gltf, index) => {
+    if (gltf.animations.length > 0) return { scene: gltf.scene, animations: gltf.animations };
+    const source = index < GUY_BODIES.length ? maleClips : femaleClips;
+    return { scene: gltf.scene, animations: retargetClips(THREE, source, gltf.scene) };
+  });
+  for (const rig of rigs) prepareCharacter(rig.scene);
   const characterDisposables = new Set<THREE.BufferGeometry | THREE.Material | THREE.Texture>();
   const geometries: THREE.BufferGeometry[] = [];
   const materials: THREE.Material[] = [];
@@ -773,8 +827,8 @@ async function mountPark(
   host.style.touchAction = "none";
 
   const scene = new THREE.Scene();
-  scene.fog = new THREE.Fog(0xc9e4f4, 36, 88);
-  const camera = new THREE.PerspectiveCamera(68, width / height, 0.08, 220);
+  scene.fog = new THREE.Fog(0xc9e4f4, 220, 2100);
+  const camera = new THREE.PerspectiveCamera(55, width / height, 0.12, 4500);
   camera.rotation.order = "YXZ";
 
   const renderer = new THREE.WebGLRenderer({
@@ -785,8 +839,8 @@ async function mountPark(
   renderer.setSize(width, height);
   renderer.setClearColor(0xc5e4f4);
   renderer.outputColorSpace = THREE.SRGBColorSpace;
-  renderer.toneMapping = THREE.NeutralToneMapping;
-  renderer.toneMappingExposure = 1.05;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.02;
   renderer.shadowMap.enabled = !mobile;
   renderer.shadowMap.type = THREE.PCFShadowMap;
   renderer.domElement.style.touchAction = "none";
@@ -807,12 +861,14 @@ async function mountPark(
   let noticeLeft = 0;
   let combatUntil = 0;
   let cinematic = 0;
-  let airY = 0;
-  let airV = 0;
+  let playerOnFloor = true;
+  const playerVelocity = new THREE.Vector3();
+  const camRay = new THREE.Ray();
+  const capsuleShift = new THREE.Vector3();
   let dodgeLeft = 0;
   let dodgeX = 0;
   let dodgeZ = 0;
-  let camDist = 4.2;
+  let camDist = CAM_DISTANCE;
   const camPos = new THREE.Vector3();
   const lookAt = new THREE.Vector3();
   const boomDir = new THREE.Vector3();
@@ -843,15 +899,17 @@ async function mountPark(
   };
   const onKeyDown = (event: KeyboardEvent) => {
     if (isTypingTarget(event.target)) return;
-    if (event.code === "KeyV" && !event.repeat) setView(view === "first" ? "third" : "first");
-    if ((event.code === "KeyC" || event.code === "KeyE") && !event.repeat) trySit();
-    if (event.code === "KeyF" && !event.repeat) tryHit();
-    if (event.code === "KeyT" && !event.repeat) tryWave();
-    if (event.code === "Space" && !event.repeat) {
-      event.preventDefault();
-      tryJump();
+    if (SHOW_FIRST_PERSON && event.code === "KeyV" && !event.repeat) setView(view === "first" ? "third" : "first");
+    if (SHOW_ACTIONS) {
+      if ((event.code === "KeyC" || event.code === "KeyE") && !event.repeat) trySit();
+      if (event.code === "KeyF" && !event.repeat) tryHit();
+      if (event.code === "KeyT" && !event.repeat) tryWave();
+      if (event.code === "Space" && !event.repeat) {
+        event.preventDefault();
+        tryJump();
+      }
+      if (event.code === "KeyZ" && !event.repeat) tryDodge();
     }
-    if (event.code === "KeyZ" && !event.repeat) tryDodge();
     if (event.code === "KeyM" && !event.repeat) {
       parkAudio.toggle();
       syncAudio();
@@ -882,18 +940,15 @@ async function mountPark(
     event.preventDefault();
     parkAudio.start();
     syncAudio();
-    const raw = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY;
-    const notch = Math.max(-0.75, Math.min(0.75, -raw / 140));
-    wheelMove = Math.max(-1.15, Math.min(1.15, wheelMove + notch));
   };
   const onContextMenu = (event: Event) => event.preventDefault();
   const onRunButton = (event: PointerEvent) => {
-    if (event.button !== 2) return;
+    if (!SHOW_ACTIONS || event.button !== 2) return;
     aiming = event.type === "pointerdown";
     bridge.setAiming(aiming);
   };
   const onPointerDown = (event: PointerEvent) => {
-    if (event.button === 2) {
+    if (SHOW_ACTIONS && event.button === 2) {
       event.preventDefault();
       aiming = true;
       bridge.setAiming(true);
@@ -946,18 +1001,18 @@ async function mountPark(
   renderer.domElement.addEventListener("pointerup", onPointerUp);
   renderer.domElement.addEventListener("pointercancel", onPointerUp);
 
-  scene.add(new THREE.HemisphereLight(0xfff4e4, 0x6a9458, 0.72));
-  scene.add(new THREE.AmbientLight(0xfff8ef, 0.18));
-  const sun = new THREE.DirectionalLight(0xfff1dd, 2.45);
-  sun.position.set(-18, 28, 12);
+  scene.add(new THREE.HemisphereLight(0xfff1e6, 0x5e7d52, 0.58));
+  scene.add(new THREE.AmbientLight(0xfff8ef, 0.14));
+  const sun = new THREE.DirectionalLight(0xfff3e4, 2.05);
+  sun.position.set(-80, 90, 40);
   sun.castShadow = !mobile;
   sun.shadow.mapSize.set(mobile ? 512 : 2048, mobile ? 512 : 2048);
-  sun.shadow.camera.near = 8;
-  sun.shadow.camera.far = 64;
-  sun.shadow.camera.left = -22;
-  sun.shadow.camera.right = 22;
-  sun.shadow.camera.top = 22;
-  sun.shadow.camera.bottom = -22;
+  sun.shadow.camera.near = 20;
+  sun.shadow.camera.far = 1400;
+  sun.shadow.camera.left = -520;
+  sun.shadow.camera.right = 520;
+  sun.shadow.camera.top = 520;
+  sun.shadow.camera.bottom = -520;
   sun.shadow.bias = -0.00018;
   sun.shadow.normalBias = 0.035;
   sun.shadow.radius = mobile ? 1.5 : 3;
@@ -970,7 +1025,7 @@ async function mountPark(
     const pmrem = new THREE.PMREMGenerator(renderer);
     envMap = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
     scene.environment = envMap;
-    scene.environmentIntensity = 0.36;
+    scene.environmentIntensity = 0.48;
     pmrem.dispose();
   }
 
@@ -1014,7 +1069,8 @@ async function mountPark(
   const trunk = mat(new THREE.MeshStandardMaterial({ color: 0x6e4a2c, roughness: 0.9 }));
   const colliders: Collider[] = [];
 
-  const lawn = new THREE.Mesh(geo(new THREE.CylinderGeometry(18, 18.7, 0.7, 80)), [
+  if (grass.map) grass.map.repeat.set(70, 70);
+  const lawn = new THREE.Mesh(geo(new THREE.CylinderGeometry(PARK_RADIUS, PARK_RADIUS + 7, 0.7, 96)), [
     earth,
     grass,
     dirt,
@@ -1076,7 +1132,6 @@ async function mountPark(
     stationSeats[0] ?? null,
   );
   colliders.splice(colliders.indexOf(station.footprint), 1);
-  postPeople(THREE, scene, rigs, clone, cast, characterDisposables, people, speakers);
   const aniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
   scene.traverse((child) => {
     const mesh = child as THREE.Mesh;
@@ -1090,13 +1145,8 @@ async function mountPark(
     }
   });
   const seed = Math.floor(Math.random() * 1_000_000);
-  const myLook = [
-    seed % SKINS.length,
-    (seed >> 3) % HAIRS.length,
-    (seed >> 6) % CLOTHES.length,
-    (seed >> 9) % 2,
-  ];
-  const player = spawnActor(THREE, myLook[3] === 1 ? rigs.female : rigs.male, clone, characterDisposables, lookFromCodes(myLook), false);
+  const myLook = fitLook(session.look);
+  const player = spawnActor(THREE, rigs[rigIndexFromCodes(myLook)] ?? rigs[0], clone, characterDisposables, lookFromCodes(myLook), false);
   const lane = (seed % 5) - 2;
   player.group.position.set(lane * 0.72, player.group.position.y, 16.2 + (seed % 3) * 0.18);
   attachTalkBubble(THREE, player, characterDisposables);
@@ -1110,10 +1160,17 @@ async function mountPark(
   const sitY = 0.58 - hipAboveRoot;
   const playerBody: Collider = { x: player.group.position.x, z: player.group.position.z, r: 0.42, owner: player };
   people.push(playerBody);
+  const spawnX = player.group.position.x;
+  const spawnZ = player.group.position.z;
+  const playerCollider = makePlayerCapsule(spawnX, spawnZ);
+  const worldOctree = buildWorldOctree(colliders, PARK_RADIUS + 6);
   yaw = Math.atan2(-(2.15 - player.group.position.x), -(14.05 - player.group.position.z));
   bodyYaw = yaw + Math.PI;
   player.facing = bodyYaw;
   player.role = "player";
+  player.civic = "player";
+  player.job = "You";
+  player.groundY = standY;
   let sitting = false;
   let sitLock = 0;
   const remotes = new Map<string, Remote>();
@@ -1138,9 +1195,11 @@ async function mountPark(
   const pushOnline = () => bridge.setOnline({ status: netStatus, count: onlineCount, room: roomName });
   const addRemote = (info: NetPlayer) => {
     if (remotes.has(info.id) || remotes.size >= 32) return;
-    const codes = info.look ?? [];
-    const actor = spawnActor(THREE, codes[3] === 1 ? rigs.female : rigs.male, clone, characterDisposables, lookFromCodes(codes), false);
+    const codes = fitLook(info.look);
+    const actor = spawnActor(THREE, rigs[rigIndexFromCodes(codes)] ?? rigs[0], clone, characterDisposables, lookFromCodes(codes), false);
     actor.role = "player";
+    actor.civic = "player";
+    actor.job = info.name || "Guest";
     const [x, z, yaw, pose, seated] = info.d ?? [0, 16, 0, 0, 0];
     actor.group.position.set(x, actor.group.position.y, z);
     actor.group.rotation.y = yaw;
@@ -1253,7 +1312,7 @@ async function mountPark(
   let cash = stash.cash;
   let items: BagItem[] = stash.items.map((item) => ({ ...item }));
   let hasGun = items.some((item) => item.kind === "gun");
-  const creamVendor = speakers.find((actor) => actor.lines.some((line) => /Vanilla|scoop/i.test(line)));
+  const creamVendor = speakers.find((actor) => actor.civic === "shop");
   const pushPocket = () => {
     hasGun = items.some((item) => item.kind === "gun");
     saveStash(cash, items);
@@ -1403,18 +1462,21 @@ async function mountPark(
     noticeLeft = 1.4;
   };
   tryJump = () => {
-    if (sitting || airY > 0.04 || dodgeLeft > 0) return;
+    if (sitting || !playerOnFloor || dodgeLeft > 0) return;
     crouching = false;
-    airV = 6.5;
+    playerVelocity.y = JUMP_SPEED;
+    playerOnFloor = false;
   };
   tryDodge = () => {
-    if (sitting || dodgeLeft > 0 || airY > 0.1) return;
+    if (sitting || dodgeLeft > 0 || !playerOnFloor) return;
     const heading = Math.hypot(motion.f, motion.s) > 0.15
       ? Math.atan2(-Math.sin(yaw) * motion.f + Math.cos(yaw) * motion.s, -Math.cos(yaw) * motion.f - Math.sin(yaw) * motion.s)
       : yaw + Math.PI;
     dodgeX = Math.sin(heading);
     dodgeZ = Math.cos(heading);
     dodgeLeft = 0.34;
+    playerVelocity.x += dodgeX * 9;
+    playerVelocity.z += dodgeZ * 9;
     playerSwing = 0.34;
     setPose(player, "play");
   };
@@ -1533,7 +1595,8 @@ async function mountPark(
       setPose(remote.actor, remote.actor.seated ? "idle" : remote.pose);
     }
     for (const scooter of scooters) stepScooter(scooter, delta, colliders, people);
-    for (const walker of walkers) stepWalker(walker, delta, player.group.position, colliders, people);
+    const hour = parkHour(t);
+    for (const walker of walkers) stepWalker(walker, delta, hour, player.group.position, colliders, people);
     if (noticeLeft > 0) {
       noticeLeft = Math.max(0, noticeLeft - delta);
       if (noticeLeft === 0) bridge.setNotice(null);
@@ -1565,17 +1628,19 @@ async function mountPark(
       if (Math.abs(moveY) < 0.04) moveY = -dead(pad.axes[1] ?? 0);
       padLook.x = dead(pad.axes[2] ?? 0);
       padLook.y = dead(pad.axes[3] ?? 0);
-      padSprint = Boolean(pad.buttons[7]?.pressed);
-      padAim = Boolean(pad.buttons[6]?.pressed);
-      const edge = (held: boolean, slot: keyof typeof padPrev, fn: () => void) => {
-        if (held && !padPrev[slot]) fn();
-        padPrev[slot] = held;
-      };
-      edge(Boolean(pad.buttons[0]?.pressed), "jump", tryJump);
-      edge(Boolean(pad.buttons[4]?.pressed), "dodge", tryDodge);
-      edge(Boolean(pad.buttons[2]?.pressed), "sit", trySit);
-      edge(Boolean(pad.buttons[3]?.pressed), "wave", tryWave);
-      edge(Boolean(pad.buttons[5]?.pressed), "hit", tryHit);
+      if (SHOW_ACTIONS) {
+        padSprint = Boolean(pad.buttons[7]?.pressed);
+        padAim = Boolean(pad.buttons[6]?.pressed);
+        const edge = (held: boolean, slot: keyof typeof padPrev, fn: () => void) => {
+          if (held && !padPrev[slot]) fn();
+          padPrev[slot] = held;
+        };
+        edge(Boolean(pad.buttons[0]?.pressed), "jump", tryJump);
+        edge(Boolean(pad.buttons[4]?.pressed), "dodge", tryDodge);
+        edge(Boolean(pad.buttons[2]?.pressed), "sit", trySit);
+        edge(Boolean(pad.buttons[3]?.pressed), "wave", tryWave);
+        edge(Boolean(pad.buttons[5]?.pressed), "hit", tryHit);
+      }
     } else {
       padLook.x = 0;
       padLook.y = 0;
@@ -1585,16 +1650,16 @@ async function mountPark(
       padPrev.wave = false;
       padPrev.hit = false;
     }
-    const isAiming = aiming || padAim;
-    crouching = keys.crouch || Boolean(pad?.buttons[1]?.pressed);
+    const isAiming = SHOW_ACTIONS && (aiming || padAim);
+    crouching = SHOW_ACTIONS && (keys.crouch || Boolean(pad?.buttons[1]?.pressed));
     if (cinematic <= 0) {
       yaw -= padLook.x * (isAiming ? 1.6 : 2.2) * delta;
       pitch = Math.max(-0.72, Math.min(0.62, pitch - padLook.y * (isAiming ? 1.3 : 1.8) * delta));
     }
     combatUntil = Math.max(0, combatUntil - delta);
     cinematic = Math.max(0, cinematic - delta);
-    wheelMove *= Math.exp(-2.6 * delta);
-    let inputF = (keys.forward ? 1 : 0) - (keys.back ? 1 : 0) + wheelMove + moveY;
+    wheelMove = 0;
+    let inputF = (keys.forward ? 1 : 0) - (keys.back ? 1 : 0) + moveY;
     let inputS = (keys.right ? 1 : 0) - (keys.left ? 1 : 0) + moveX;
     const inputMag = Math.hypot(inputF, inputS);
     if (inputMag > 1) {
@@ -1609,57 +1674,63 @@ async function mountPark(
     const wantsMove = movingAmount > 0.18 && sitLock <= 0;
     if (wantsMove && sitting) standUp();
     const moving = wantsMove && !sitting;
-    const sprinting = moving && (keys.run || mouseRun || buttonRun || padSprint);
-    const running = moving && !sprinting && movingAmount > 0.58;
+    const sprinting = SHOW_ACTIONS && moving && (keys.run || mouseRun || buttonRun || padSprint);
+    const running = SHOW_ACTIONS && moving && !sprinting && movingAmount > 0.58;
     const forwardX = -Math.sin(yaw);
     const forwardZ = -Math.cos(yaw);
     const rightX = Math.cos(yaw);
     const rightZ = -Math.sin(yaw);
-    if (dodgeLeft > 0) {
-      const dash = 11.5 * delta;
-      const next = steer(
-        player.group.position.x,
-        player.group.position.z,
-        player.group.position.x + dodgeX * dash,
-        player.group.position.z + dodgeZ * dash,
-        0.42,
-        colliders,
-        people,
-        playerBody,
-      );
-      player.group.position.x = next.x;
-      player.group.position.z = next.z;
-      dodgeLeft = Math.max(0, dodgeLeft - delta);
-    } else if (moving) {
-      const speed = crouching ? 2.15 : sprinting ? 8.8 : running ? 6.15 : 4.35;
-      const step = speed * movingAmount * delta;
-      const moveX = forwardX * motion.f + rightX * motion.s;
-      const moveZ = forwardZ * motion.f + rightZ * motion.s;
-      const moveLen = Math.hypot(moveX, moveZ) || 1;
-      const next = steer(
-        player.group.position.x,
-        player.group.position.z,
-        player.group.position.x + (moveX / moveLen) * step,
-        player.group.position.z + (moveZ / moveLen) * step,
-        crouching ? 0.38 : 0.42,
-        colliders,
-        people,
-        playerBody,
-      );
-      player.group.position.x = next.x;
-      player.group.position.z = next.z;
-      const reach = Math.hypot(player.group.position.x, player.group.position.z);
-      const limit = 16.6;
-      if (reach > limit) {
-        player.group.position.x *= limit / reach;
-        player.group.position.z *= limit / reach;
+    const wishX = forwardX * motion.f + rightX * motion.s;
+    const wishZ = forwardZ * motion.f + rightZ * motion.s;
+    const wishLen = Math.hypot(wishX, wishZ);
+    dodgeLeft = Math.max(0, dodgeLeft - delta);
+    if (!sitting) {
+      const frameDt = Math.min(0.05, delta);
+      const stepDt = frameDt / STEPS_PER_FRAME;
+      setCapsuleCrouch(playerCollider, crouching && playerOnFloor);
+      const speed = crouching ? 10 : sprinting ? 36 : running ? 25 : 18;
+      for (let i = 0; i < STEPS_PER_FRAME; i += 1) {
+        if (moving && wishLen > 0.001) {
+          applyMove(playerVelocity, stepDt, playerOnFloor, wishX / wishLen, wishZ / wishLen, speed);
+        }
+        playerOnFloor = updatePlayer(worldOctree, playerCollider, playerVelocity, stepDt, playerOnFloor);
       }
+      if (playerCollider.start.y < -8) {
+        playerCollider.start.set(spawnX, PLAYER_RADIUS, spawnZ);
+        playerCollider.end.set(spawnX, PLAYER_HEIGHT, spawnZ);
+        playerCollider.radius = PLAYER_RADIUS;
+        playerVelocity.set(0, 0, 0);
+        playerOnFloor = true;
+      }
+      player.group.position.x = playerCollider.start.x;
+      player.group.position.z = playerCollider.start.z;
+      const lift = Math.max(0, playerCollider.start.y - playerCollider.radius);
+      player.group.position.y = standY + lift - (crouching && playerOnFloor ? 0.28 : 0);
+      const reach = Math.hypot(player.group.position.x, player.group.position.z);
+      if (reach > PARK_WALK) {
+        player.group.position.x *= PARK_WALK / reach;
+        player.group.position.z *= PARK_WALK / reach;
+        playerCollider.translate(
+          capsuleShift.set(
+            player.group.position.x - playerCollider.start.x,
+            0,
+            player.group.position.z - playerCollider.start.z,
+          ),
+        );
+      }
+    } else {
+      playerVelocity.set(0, 0, 0);
+      player.group.position.y = sitY;
+      playerCollider.start.set(player.group.position.x, PLAYER_RADIUS, player.group.position.z);
+      setCapsuleCrouch(playerCollider, false);
+    }
+    if (moving && !sitting && wishLen > 0.001) {
       if (isAiming) {
         const desired = yaw + Math.PI;
         const diff = Math.atan2(Math.sin(desired - bodyYaw), Math.cos(desired - bodyYaw));
         bodyYaw += diff * (1 - Math.exp(-10 * delta));
       } else {
-        const desired = Math.atan2(moveX, moveZ);
+        const desired = Math.atan2(wishX, wishZ);
         const diff = Math.atan2(Math.sin(desired - bodyYaw), Math.cos(desired - bodyYaw));
         bodyYaw += diff * (1 - Math.exp(-12 * delta));
       }
@@ -1668,29 +1739,34 @@ async function mountPark(
       const diff = Math.atan2(Math.sin(desired - bodyYaw), Math.cos(desired - bodyYaw));
       bodyYaw += diff * (1 - Math.exp(-10 * delta));
     }
-    airV -= 22 * delta;
-    airY = Math.max(0, airY + airV * delta);
-    if (airY === 0) airV = Math.max(airV, 0);
-    player.group.position.y = sitting ? sitY : standY + airY - (crouching && airY === 0 ? 0.28 : 0);
     playerBody.x = player.group.position.x;
     playerBody.z = player.group.position.z;
     playerBody.fixed = sitting;
     separatePeople(people);
     for (const body of people) {
-      if (!body.fixed && body.owner) {
+      if (!body.fixed && body.owner && body.owner !== player) {
         const cleared = resolveCircle(body.x, body.z, body.r, colliders);
         body.x = cleared.x;
         body.z = cleared.z;
         const reach = Math.hypot(body.x, body.z);
-        if (reach > 16.6) {
-          body.x *= 16.6 / reach;
-          body.z *= 16.6 / reach;
+        if (reach > PARK_WALK) {
+          body.x *= PARK_WALK / reach;
+          body.z *= PARK_WALK / reach;
         }
       }
-      if (body.owner && !body.owner.seated) {
+      if (body.owner && !body.owner.seated && body.owner !== player) {
         body.owner.group.position.x = body.x;
         body.owner.group.position.z = body.z;
       }
+    }
+    capsuleShift.set(playerBody.x - playerCollider.start.x, 0, playerBody.z - playerCollider.start.z);
+    if (capsuleShift.lengthSq() > 1e-8) {
+      playerCollider.translate(capsuleShift);
+      playerOnFloor = updatePlayer(worldOctree, playerCollider, playerVelocity, 0, playerOnFloor);
+      player.group.position.x = playerCollider.start.x;
+      player.group.position.z = playerCollider.start.z;
+      playerBody.x = playerCollider.start.x;
+      playerBody.z = playerCollider.start.z;
     }
     for (const scooter of scooters) {
       scooter.group.position.x = scooter.collider.x;
@@ -1706,7 +1782,7 @@ async function mountPark(
       playerSwing = Math.max(0, playerSwing - delta);
       setPose(player, "play");
       if (playerSwing === 0) setPose(player, "idle");
-    } else if (airY > 0.08) {
+    } else if (!playerOnFloor) {
       setPose(player, "idle");
     } else {
       setPose(player, sitting || crouching ? "idle" : sprinting ? "run" : moving ? "walk" : "idle");
@@ -1735,7 +1811,7 @@ async function mountPark(
       actor.mixer.update(delta);
       if (actor.seated) applySit(actor.group);
     }
-    if (crouching && !sitting && airY <= 0) applyCrouch(player.group);
+    if (crouching && !sitting && playerOnFloor) applyCrouch(player.group);
     net.send(
       [player.group.position.x, player.group.position.z, bodyYaw, poseCode[player.pose], sitting ? 1 : 0],
       t * 1000,
@@ -1758,7 +1834,23 @@ async function mountPark(
       }
       if (nearThing && !sitting) camMode = "interact";
     }
-    placeCamera(camera, player.group.position, yaw, pitch, view, camMode, delta, follow, colliders, camDist, camPos, lookAt, boomDir);
+    placeCamera(
+      camera,
+      player.group.position,
+      yaw,
+      pitch,
+      view,
+      camMode,
+      delta,
+      follow,
+      colliders,
+      camDist,
+      camPos,
+      lookAt,
+      boomDir,
+      worldOctree,
+      camRay,
+    );
     renderer.render(scene, camera);
     frame = requestAnimationFrame(tick);
   };
@@ -2879,8 +2971,8 @@ function addFence(
   geo: <T extends THREE.BufferGeometry>(geometry: T) => T,
   wood: THREE.Material,
 ) {
-  const radius = 17.3;
-  const count = 84;
+  const radius = PARK_RADIUS * (17.3 / 18);
+  const count = 240;
   const step = (Math.PI * 2) / count;
   const segment = 2 * radius * Math.sin(step / 2);
   const keep: number[] = [];
@@ -2889,7 +2981,7 @@ function addFence(
     const midA = a + step / 2;
     const midX = Math.cos(midA) * radius;
     const midZ = Math.sin(midA) * radius;
-    if (midZ > 0 && Math.abs(midX) < 2.1) continue;
+    if (midZ > 0 && Math.abs(midX) < 7) continue;
     keep.push(i);
   }
   const posts = new THREE.InstancedMesh(geo(new THREE.BoxGeometry(0.13, 1.0, 0.13)), wood, count);
@@ -2927,7 +3019,7 @@ function addHorizon(
   mobile: boolean,
 ) {
   const meadow = new THREE.Mesh(
-    geo(new THREE.CircleGeometry(95, 48)),
+    geo(new THREE.CircleGeometry(2100, 48)),
     mat(new THREE.MeshStandardMaterial({ color: 0x86a86a, roughness: 1 })),
   );
   meadow.rotation.x = -Math.PI / 2;
@@ -2939,18 +3031,18 @@ function addHorizon(
   );
   const hillGeo = geo(new THREE.ConeGeometry(1, 1, mobile ? 7 : 9, 1));
   const hills = [
-    [0, 58, 16, 9],
-    [0.45, 66, 20, 13],
-    [0.95, 60, 15, 8],
-    [1.5, 70, 24, 15],
-    [2.05, 62, 17, 10],
-    [2.6, 68, 21, 12],
-    [3.15, 60, 15, 9],
-    [3.7, 72, 26, 16],
-    [4.25, 63, 18, 11],
-    [4.8, 67, 20, 12],
-    [5.35, 59, 15, 8],
-    [5.85, 69, 22, 14],
+    [0, 1150, 70, 40],
+    [0.45, 1240, 85, 55],
+    [0.95, 1180, 65, 35],
+    [1.5, 1300, 100, 65],
+    [2.05, 1210, 75, 45],
+    [2.6, 1260, 90, 50],
+    [3.15, 1170, 65, 40],
+    [3.7, 1340, 110, 70],
+    [4.25, 1220, 80, 48],
+    [4.8, 1250, 85, 50],
+    [5.35, 1160, 65, 35],
+    [5.85, 1280, 95, 60],
   ] as const;
   hills.forEach(([angle, dist, radius, height], index) => {
     const hill = new THREE.Mesh(hillGeo, hillMats[index % hillMats.length]);
@@ -2965,7 +3057,7 @@ function addHorizon(
   const dummy = new THREE.Object3D();
   for (let i = 0; i < farTrees.count; i += 1) {
     const a = seeded(i * 7 + 3) * Math.PI * 2;
-    const d = 24 + seeded(i * 5 + 1) * 20;
+    const d = 950 + seeded(i * 5 + 1) * 250;
     const s = 0.8 + seeded(i * 11 + 2) * 0.9;
     dummy.position.set(Math.cos(a) * d, 2.1 * s - 0.72, Math.sin(a) * d);
     dummy.scale.set(s, s, s);
@@ -3003,8 +3095,8 @@ function addSky(
   const sunSprite = new THREE.Sprite(
     mat(new THREE.SpriteMaterial({ map: sunTexture, transparent: true, depthWrite: false, fog: false, toneMapped: false })),
   );
-  sunSprite.position.copy(sunDirection).normalize().multiplyScalar(88);
-  sunSprite.scale.set(26, 26, 1);
+  sunSprite.position.copy(sunDirection).normalize().multiplyScalar(1400);
+  sunSprite.scale.set(120, 120, 1);
   scene.add(sunSprite);
 
   const cloudCanvas = document.createElement("canvas");
@@ -3038,15 +3130,15 @@ function addSky(
   for (let i = 0; i < cloudCount; i += 1) {
     const cloud = new THREE.Sprite(cloudMat);
     const a = (i / cloudCount) * Math.PI * 2 + seeded(i + 21) * 0.5;
-    const d = 54 + seeded(i + 33) * 24;
-    const w = 16 + seeded(i + 45) * 14;
-    cloud.position.set(Math.cos(a) * d, 20 + seeded(i + 57) * 14, Math.sin(a) * d);
+    const d = 800 + seeded(i + 33) * 400;
+    const w = 70 + seeded(i + 45) * 50;
+    cloud.position.set(Math.cos(a) * d, 90 + seeded(i + 57) * 40, Math.sin(a) * d);
     cloud.scale.set(w, w * 0.5, 1);
     scene.add(cloud);
   }
 
   const sky = new THREE.Mesh(
-    new THREE.SphereGeometry(96, 28, 18),
+    new THREE.SphereGeometry(2600, 28, 18),
     mat(
       new THREE.ShaderMaterial({
         side: THREE.BackSide,
@@ -3163,23 +3255,6 @@ function clipNamed(clips: THREE.AnimationClip[], name: string) {
   return clip;
 }
 
-const SKINS = [0xf6d7c3, 0xefc2a4, 0xe0ac84, 0xc68642, 0xa86b3c, 0x8d5524, 0x6f4228, 0x5a3824, 0x3f2918];
-const HAIRS = [0x1c1c1c, 0x2b2118, 0x4a3422, 0x6b4428, 0x8d6239, 0xc6a36a, 0x3a2418, 0x111111];
-const CLOTHES = [
-  [0xd4543c, 0x31425c, 0x241c18],
-  [0xf0c14a, 0x3d3428, 0x241c18],
-  [0x3d6fd8, 0x2a3142, 0x1a1a1a],
-  [0x8d4ec9, 0x2c2438, 0x241c18],
-  [0xe07aa8, 0x3a2a32, 0x241c18],
-  [0xf4f1ea, 0x31425c, 0x2a211c],
-  [0x2f6f4e, 0x1e2a24, 0x1a1a1a],
-  [0xe8e4dc, 0x6b3a2a, 0x241c18],
-  [0xc65b45, 0x243044, 0x1a1a1a],
-  [0x4aa3c7, 0x2a3340, 0x241c18],
-  [0xf2a65a, 0x3e3428, 0x2a211c],
-  [0x7d4e3b, 0x243044, 0x1a1a1a],
-];
-const CLOTH_NAMES = new Set(["Red_Dark", "LightBrown", "Red", "Brown", "LimeGreen", "White"]);
 const VISITOR_LINES = [
   "Welcome to The Hangout.",
   "The gazebo is the coolest seat in the park.",
@@ -3198,16 +3273,6 @@ const POLICE_LINES = [
   "All quiet on the grounds. Carry on.",
   "Welcome in. We are on watch.",
 ];
-
-function lookFromCodes(codes: number[]): Look {
-  const pick = <T,>(list: T[], index: number | undefined) => list[Math.abs(Math.trunc(index ?? 0)) % list.length];
-  return {
-    skin: pick(SKINS, codes[0]),
-    hair: pick(HAIRS, codes[1]),
-    cloth: pick(CLOTHES, codes[2]),
-    police: false,
-  };
-}
 
 function nameTag(
   THREE: typeof import("three"),
@@ -3263,47 +3328,6 @@ function linesFor(role: "visitor" | "police", index: number) {
   const source = role === "police" ? POLICE_LINES : VISITOR_LINES;
   const shift = index % source.length;
   return source.slice(shift).concat(source.slice(0, shift));
-}
-
-function clothColor(meshName: string, look: Look) {
-  const name = meshName.toLowerCase();
-  if (look.police) {
-    if (name.includes("leg")) return 0x151922;
-    if (name.includes("feet") || name.includes("foot")) return 0x111111;
-    return 0x1a2d52;
-  }
-  if (name.includes("leg")) return look.cloth[1] ?? look.cloth[0];
-  if (name.includes("feet") || name.includes("foot")) return look.cloth[2] ?? 0x241c18;
-  return look.cloth[0];
-}
-
-function styleMaterial(material: THREE.Material, meshName: string, look: Look) {
-  const name = material.name || "";
-  const next = material.clone() as THREE.MeshStandardMaterial;
-  const head = meshName.toLowerCase().includes("head");
-  if (name === "Skin" && next.color) {
-    next.color.setHex(look.skin);
-    next.roughness = 0.84;
-    next.metalness = 0;
-    next.envMapIntensity = 0;
-    next.emissive?.setHex(0x000000);
-    next.emissiveIntensity = 0;
-  } else if ((name === "Hair" || name === "Eyebrows" || (head && name === "Brown")) && next.color) {
-    next.color.setHex(look.hair);
-    next.roughness = 0.76;
-    next.metalness = 0;
-    next.envMapIntensity = 0.08;
-    next.emissive?.setHex(0x000000);
-    next.emissiveIntensity = 0;
-  } else if (CLOTH_NAMES.has(name) && next.color) {
-    next.color.setHex(clothColor(meshName, look));
-    next.roughness = 0.78;
-    next.metalness = 0;
-    next.envMapIntensity = 0.16;
-    next.emissive?.setHex(0x000000);
-    next.emissiveIntensity = 0;
-  }
-  return next;
 }
 
 function attachPoliceGear(
@@ -3426,6 +3450,8 @@ function spawnActor(
     actions,
     pose: "idle",
     role,
+    civic: look.police ? "police" : "pedestrian",
+    job: look.police ? "Officer" : "Visitor",
     lines: linesFor(role, 0),
     line: 0,
     cooldown: 0.6,
@@ -3435,6 +3461,7 @@ function spawnActor(
     seated: false,
     voice: 0,
     stagger: 0,
+    groundY: group.position.y,
   };
 }
 
@@ -3447,65 +3474,71 @@ function setPose(actor: Actor, pose: Pose) {
   actor.pose = pose;
 }
 
+function groundActor(THREE: typeof import("three"), actor: Actor, child: boolean) {
+  if (child) actor.group.scale.multiplyScalar(0.74);
+  actor.group.updateMatrixWorld(true);
+  const grounded = new THREE.Box3().setFromObject(actor.group);
+  actor.group.position.y -= grounded.min.y;
+  actor.groundY = actor.group.position.y;
+}
+
 function addResidents(
   THREE: typeof import("three"),
   scene: THREE.Scene,
-  rigs: { male: Rig; female: Rig },
+  rigs: Rig[],
   clone: (source: THREE.Object3D) => THREE.Object3D,
   cast: Actor[],
   disposables: Set<THREE.BufferGeometry | THREE.Material | THREE.Texture>,
   people: Collider[],
-  colliders: Collider[],
+  _colliders: Collider[],
   stationSeat: { x: number; z: number; facing: number } | null,
 ) {
-  const openLoop = (radius: number, count: number, reverse = false) => {
-    const points = [];
-    for (let i = 0; i < count; i += 1) {
-      const angle = ((reverse ? count - i : i) / count) * Math.PI * 2;
-      const cleared = resolveCircle(Math.cos(angle) * radius, Math.sin(angle) * radius, 0.9, colliders);
-      const reach = Math.hypot(cleared.x, cleared.z);
-      const limit = 15.2;
-      points.push(reach > limit ? { x: (cleared.x * limit) / reach, z: (cleared.z * limit) / reach } : cleared);
-    }
-    return points;
-  };
-  const visitorRoutes = [
-    openLoop(8.15, 16),
-    openLoop(8.15, 16, true),
-    openLoop(3.85, 10),
-    openLoop(10.5, 16),
-    openLoop(12.4, 14, true),
-    openLoop(7.35, 14),
-  ];
-  const policeLoop = openLoop(13.8, 16);
+  if (stationSeat) setDeskLandmark(stationSeat.x, stationSeat.z);
+  const hour = parkHour(0);
   const walkers: Walker[] = [];
   const speakers: Actor[] = [];
   const scooters: Scooter[] = [];
+  if (!SHOW_NPCS) return { walkers, speakers, scooters };
 
-  const placeWalker = (
-    route: Array<{ x: number; z: number }>,
-    index: number,
-    police: boolean,
-    rig: Rig,
-  ) => {
-    const actor = spawnActor(THREE, rig, clone, disposables, lookFor(index + (police ? 4 : 0), police));
-    const start = route[index % route.length];
-    const next = route[(index + 1) % route.length];
-    actor.group.position.set(start.x, actor.group.position.y, start.z);
-    actor.facing = Math.atan2(next.x - start.x, next.z - start.z);
+  CIVIC_PEOPLE.forEach((spec, index) => {
+    const actor = spawnActor(
+      THREE,
+      rigs[(spec.female ? GUY_BODIES.length : 0) + (index % GUY_BODIES.length)] ?? rigs[0],
+      clone,
+      disposables,
+      lookFor(index + (spec.police ? 4 : 0), spec.police),
+    );
+    groundActor(THREE, actor, Boolean(spec.child));
+    const opening = currentBeat(spec.beats, hour);
+    const start = spotFor(opening.at, spec.slot, opening.exact);
+    const sitNow = opening.doing === "sit";
+    actor.group.position.set(start.x, sitNow ? actor.groundY - 0.38 : actor.groundY, start.z);
+    actor.facing = Math.atan2(-start.x, -start.z);
+    if (opening.at === "desk" && stationSeat) actor.facing = stationSeat.facing;
     actor.group.rotation.y = actor.facing;
-    actor.lines = linesFor(police ? "police" : "visitor", index);
-    actor.voice = index + (police ? 3 : 0);
-    actor.cooldown = index * 0.4;
+    actor.civic = spec.kind;
+    actor.job = spec.job;
+    actor.role = spec.police ? "police" : "visitor";
+    actor.lines = opening.lines;
+    actor.voice = index;
+    actor.cooldown = (index % 5) * 0.35;
+    actor.seated = sitNow;
+    if (opening.doing === "play") setPose(actor, "play");
     scene.add(actor.group);
-    const collider: Collider = { x: start.x, z: start.z, r: 0.46, owner: actor };
+    const collider: Collider = {
+      x: start.x,
+      z: start.z,
+      r: spec.child ? 0.34 : 0.46,
+      owner: actor,
+      fixed: sitNow || opening.doing === "work" || opening.doing === "play",
+    };
     people.push(collider);
     const walker: Walker = {
       ...actor,
-      route,
-      index: index % route.length,
-      speed: police ? 4.4 : 3.8 + (index % 4) * 0.16,
-      pause: index * 0.15,
+      beats: spec.beats,
+      slot: spec.slot,
+      speed: spec.speed,
+      pause: 0,
       collider,
       stuck: 0,
       side: index % 2 === 0 ? 1 : -1,
@@ -3513,24 +3546,31 @@ function addResidents(
     cast.push(walker);
     speakers.push(walker);
     walkers.push(walker);
-  };
-
-  visitorRoutes.forEach((route, index) => {
-    placeWalker(route, index, false, index % 2 === 0 ? rigs.male : rigs.female);
   });
-  const placeScooter = (index: number, rig: Rig) => {
-    const actor = spawnActor(THREE, rig, clone, disposables, lookFor(index + 4, true));
+
+  CIVIC_RIDES.forEach((spec, index) => {
+    const actor = spawnActor(
+      THREE,
+      rigs[(spec.female ? GUY_BODIES.length : 0) + (index % GUY_BODIES.length)] ?? rigs[0],
+      clone,
+      disposables,
+      lookFor(index + 4, spec.police),
+    );
     const hip = actor.group.getObjectByName("Hips");
     const hipPoint = new THREE.Vector3();
     if (hip) hip.getWorldPosition(hipPoint);
     const hipAbove = hip ? hipPoint.y - actor.group.position.y : 0.9;
     const scooter = makeScooter(THREE);
-    const start = policeLoop[index % policeLoop.length];
-    const next = policeLoop[(index + 1) % policeLoop.length];
+    const loop = routeFor(spec.stops);
+    const start = loop[index % loop.length];
+    const next = loop[(index + 1) % loop.length];
     actor.facing = Math.atan2(next.x - start.x, next.z - start.z);
     actor.seated = true;
-    actor.lines = linesFor("police", index);
-    actor.voice = index + 3;
+    actor.civic = spec.kind;
+    actor.job = spec.job;
+    actor.role = spec.police ? "police" : "visitor";
+    actor.lines = spec.lines;
+    actor.voice = index + 30;
     actor.group.position.set(0, 0.66 - hipAbove, -0.1);
     actor.group.rotation.y = 0;
     scooter.add(actor.group);
@@ -3545,135 +3585,17 @@ function addResidents(
       group: scooter,
       rider: actor,
       collider,
-      route: policeLoop,
-      index: index % policeLoop.length,
-      speed: 6.2,
-      pause: index * 0.12,
+      route: loop,
+      index: index % loop.length,
+      speed: spec.speed,
+      pause: index * 0.2,
+      stopPause: spec.stopPause,
       stuck: 0,
       side: index % 2 === 0 ? 1 : -1,
     });
-  };
-  placeScooter(0, rigs.male);
-  placeScooter(7, rigs.female);
-  placeScooter(14, rigs.male);
-
-  if (stationSeat) {
-    const desk = spawnActor(THREE, rigs.female, clone, disposables, lookFor(9, true));
-    desk.group.position.set(stationSeat.x, -0.4, stationSeat.z);
-    desk.facing = stationSeat.facing;
-    desk.group.rotation.y = stationSeat.facing;
-    desk.seated = true;
-    desk.lines = ["This is the station. The gold seats are ours.", "Park the scooter and come inside if you need us.", "We watch the paths from here."];
-    desk.voice = 15;
-    scene.add(desk.group);
-    cast.push(desk);
-    speakers.push(desk);
-    people.push({ x: stationSeat.x, z: stationSeat.z, r: 0.46, owner: desk, fixed: true });
-  }
-
-  for (const [index, degrees] of [30, 150, 210, 270].entries()) {
-    const angle = (degrees * Math.PI) / 180;
-    const actor = spawnActor(THREE, index % 2 === 0 ? rigs.female : rigs.male, clone, disposables, lookFor(index + 6, false));
-    const x = Math.cos(angle) * 6.25;
-    const z = Math.sin(angle) * 6.25;
-    actor.group.position.set(x, actor.group.position.y, z);
-    actor.facing = Math.atan2(-x, -z);
-    actor.group.rotation.y = actor.facing;
-    actor.lines = linesFor("visitor", index + 2);
-    actor.voice = index + 8;
-    scene.add(actor.group);
-    cast.push(actor);
-    speakers.push(actor);
-    people.push({ x, z, r: 0.42, owner: actor, fixed: true });
-  }
-
-  const guard = spawnActor(THREE, rigs.female, clone, disposables, lookFor(2, true));
-  guard.group.position.set(2.75, guard.group.position.y, 14.55);
-  guard.facing = Math.atan2(-2.75, -1.2);
-  guard.group.rotation.y = guard.facing;
-  guard.lines = linesFor("police", 3);
-  guard.voice = 11;
-  scene.add(guard.group);
-  cast.push(guard);
-  speakers.push(guard);
-  people.push({ x: 2.75, z: 14.55, r: 0.46, owner: guard, fixed: true });
-
-  const poolGuard = spawnActor(THREE, rigs.male, clone, disposables, lookFor(5, true));
-  poolGuard.group.position.set(8.15, poolGuard.group.position.y, -7.15);
-  poolGuard.facing = Math.atan2(11 - 8.15, -9 - -7.15);
-  poolGuard.group.rotation.y = poolGuard.facing;
-  poolGuard.lines = ["The pool is open. No running on the deck.", "Park security. Enjoy the water.", "Stay at the ladder end if you are just looking."];
-  poolGuard.voice = 12;
-  scene.add(poolGuard.group);
-  cast.push(poolGuard);
-  speakers.push(poolGuard);
-  people.push({ x: 8.15, z: -7.15, r: 0.46, owner: poolGuard, fixed: true });
+  });
 
   return { walkers, speakers, scooters };
-}
-
-function postPeople(
-  THREE: typeof import("three"),
-  scene: THREE.Scene,
-  rigs: { male: Rig; female: Rig },
-  clone: (source: THREE.Object3D) => THREE.Object3D,
-  cast: Actor[],
-  disposables: Set<THREE.BufferGeometry | THREE.Material | THREE.Texture>,
-  people: Collider[],
-  speakers: Actor[],
-) {
-  const spun = (ox: number, oz: number, lx: number, lz: number, rot: number) => ({
-    x: ox + lx * Math.cos(rot) - lz * Math.sin(rot),
-    z: oz + lx * Math.sin(rot) + lz * Math.cos(rot),
-  });
-  const place = (
-    x: number,
-    z: number,
-    facing: number,
-    lookIndex: number,
-    police: boolean,
-    rig: Rig,
-    lines: string[],
-    voice: number,
-    seated: boolean,
-    play: boolean,
-  ) => {
-    const actor = spawnActor(THREE, rig, clone, disposables, lookFor(lookIndex, police));
-    actor.group.position.set(x, seated ? -0.4 : actor.group.position.y, z);
-    actor.facing = facing;
-    actor.group.rotation.y = facing;
-    actor.lines = lines;
-    actor.voice = voice;
-    actor.seated = seated;
-    if (play) setPose(actor, "play");
-    scene.add(actor.group);
-    cast.push(actor);
-    speakers.push(actor);
-    people.push({ x, z, r: 0.42, owner: actor, fixed: true });
-  };
-  const table = 0.3;
-  const faceAcross = Math.PI / 2 - table;
-  const near = spun(-6.6, 8.6, -1.9, 0, table);
-  const far = spun(-6.6, 8.6, 1.9, 0, table);
-  place(near.x, near.z, faceAcross, 1, false, rigs.male, ["Nice serve.", "That one clipped the edge.", "Your point."], 20, false, true);
-  place(far.x, far.z, faceAcross + Math.PI, 4, false, rigs.female, ["I can return that.", "Ready when you are.", "Good rally."], 21, false, true);
-  const seatA = spun(-9.2, 3.2, 0, -0.82, 0.4);
-  const seatB = spun(-9.2, 3.2, 0, 0.82, 0.4);
-  place(seatA.x, seatA.z, 0.4, 6, false, rigs.female, ["Your turn.", "I think you are bluffing.", "One more hand."], 22, true, false);
-  place(seatB.x, seatB.z, 0.4 + Math.PI, 8, false, rigs.male, ["Pass me a card.", "That was a lucky draw.", "I am keeping this one."], 23, true, false);
-  const vendor = spun(-3.1, 11.8, 0, -0.72, 0.5);
-  place(
-    vendor.x,
-    vendor.z,
-    0.5,
-    3,
-    false,
-    rigs.female,
-    ["Vanilla, chocolate, or strawberry?", "The cone is warm and the scoop is cold.", "Want a second scoop?"],
-    24,
-    false,
-    false,
-  );
 }
 
 function addPoliceStation(
@@ -3979,6 +3901,7 @@ function stepScooter(scooter: Scooter, delta: number, world: Collider[], people:
   const z = scooter.collider.z;
   if (Math.hypot(target.x - x, target.z - z) < 0.9) {
     scooter.index = (scooter.index + 1) % scooter.route.length;
+    scooter.pause = scooter.stopPause;
     scooter.stuck = 0;
     return;
   }
@@ -4052,11 +3975,15 @@ function turnToward(walker: Walker, x: number, z: number, delta: number, sharp: 
 function stepWalker(
   walker: Walker,
   delta: number,
+  hour: number,
   player: THREE.Vector3,
   world: Collider[],
   people: Collider[],
 ) {
-  walker.actions.walk.setEffectiveTimeScale(1.7);
+  walker.actions.walk.setEffectiveTimeScale(walker.civic === "child" ? 1.9 : walker.civic === "elder" ? 1.25 : 1.7);
+  const beat = currentBeat(walker.beats, hour);
+  walker.lines = beat.lines;
+  const target = spotFor(beat.at, walker.slot, beat.exact);
   if (walker.stagger > 0) {
     walker.stagger -= delta;
     setPose(walker, "idle");
@@ -4064,29 +3991,37 @@ function stepWalker(
     walker.collider.z = walker.group.position.z;
     return;
   }
-  if (walker.pause > 0) {
-    walker.pause -= delta;
-    setPose(walker, "idle");
+  const away = Math.hypot(target.x - walker.group.position.x, target.z - walker.group.position.z);
+  if (away <= 0.7) {
+    if (beat.doing === "sit") {
+      if (!walker.seated) {
+        walker.seated = true;
+        walker.group.position.y = walker.groundY - 0.38;
+      }
+    } else if (walker.seated) {
+      walker.seated = false;
+      walker.group.position.y = walker.groundY;
+    }
+    walker.collider.fixed = beat.doing === "sit" || beat.doing === "work" || beat.doing === "play";
+    walker.collider.x = walker.group.position.x;
+    walker.collider.z = walker.group.position.z;
+    walker.stuck = 0;
+    if (beat.doing === "play") setPose(walker, "play");
+    else setPose(walker, "idle");
     if (Math.hypot(player.x - walker.group.position.x, player.z - walker.group.position.z) < 2.2) {
       turnToward(walker, player.x, player.z, delta, 5);
     }
-    walker.collider.x = walker.group.position.x;
-    walker.collider.z = walker.group.position.z;
     return;
   }
-  const target = walker.route[walker.index];
+  if (walker.seated) {
+    walker.seated = false;
+    walker.group.position.y = walker.groundY;
+  }
+  walker.collider.fixed = false;
   const aim = crowdAim(walker.group.position.x, walker.group.position.z, target.x, target.z, walker.collider, people);
-  const aimX = aim.x;
-  const aimZ = aim.z;
-  const dx = aimX - walker.group.position.x;
-  const dz = aimZ - walker.group.position.z;
+  const dx = aim.x - walker.group.position.x;
+  const dz = aim.z - walker.group.position.z;
   const distance = Math.hypot(dx, dz);
-  if (Math.hypot(target.x - walker.group.position.x, target.z - walker.group.position.z) < 0.6) {
-    walker.index = (walker.index + 1) % walker.route.length;
-    walker.pause = 0.08;
-    walker.stuck = 0;
-    return;
-  }
   const step = Math.min(walker.speed * delta, Math.max(distance, 0.001));
   const next = steer(
     walker.group.position.x,
@@ -4107,15 +4042,19 @@ function stepWalker(
   walker.collider.z = next.z;
   if (moved < step * 0.35) {
     walker.stuck += delta;
-    if (walker.stuck > 0.6) {
-      walker.side *= -1;
+    if (walker.stuck > 0.7) walker.side *= -1;
+    if (walker.stuck > 2.6) {
+      walker.group.position.x = target.x;
+      walker.group.position.z = target.z;
+      walker.collider.x = target.x;
+      walker.collider.z = target.z;
       walker.stuck = 0;
     }
   } else {
     walker.stuck = Math.max(0, walker.stuck - delta * 2);
   }
-  turnToward(walker, aimX, aimZ, delta, 12);
-  setPose(walker, "walk");
+  turnToward(walker, aim.x, aim.z, delta, 12);
+  setPose(walker, walker.speed >= 4.15 ? "run" : "walk");
 }
 
 function pointBlocked(x: number, z: number, y: number, radius: number, colliders: Collider[]) {
@@ -4172,6 +4111,8 @@ function placeCamera(
   camPos: THREE.Vector3,
   lookAt: THREE.Vector3,
   boomDir: THREE.Vector3,
+  octree: Octree,
+  camRay: THREE.Ray,
 ) {
   const forwardX = -Math.sin(yaw);
   const forwardZ = -Math.cos(yaw);
@@ -4190,11 +4131,11 @@ function placeCamera(
   }
 
   const rig = {
-    explore: { distance: zoom, height: 1.92, shoulder: 0.18, look: 1.18, fov: 52, lerp: 8.5 },
-    combat: { distance: Math.min(zoom, 3.15), height: 1.72, shoulder: 0.48, look: 1.28, fov: 48, lerp: 12 },
-    aim: { distance: 2.05, height: 1.58, shoulder: 0.68, look: 1.42, fov: 40, lerp: 14 },
-    interact: { distance: 3.35, height: 1.82, shoulder: 0.22, look: 1.05, fov: 50, lerp: 6.5 },
-    cinematic: { distance: 6.4, height: 3.15, shoulder: 0.1, look: 0.85, fov: 46, lerp: 3.2 },
+    explore: { distance: CAM_DISTANCE, height: 9.2, shoulder: 0.2, look: 1.2, fov: 55, lerp: 7 },
+    combat: { distance: CAM_DISTANCE, height: 9.2, shoulder: 0.2, look: 1.2, fov: 55, lerp: 7 },
+    aim: { distance: CAM_DISTANCE, height: 9.2, shoulder: 0.2, look: 1.2, fov: 55, lerp: 7 },
+    interact: { distance: CAM_DISTANCE, height: 9.2, shoulder: 0.2, look: 1.2, fov: 55, lerp: 7 },
+    cinematic: { distance: CAM_DISTANCE, height: 9.2, shoulder: 0.2, look: 1.2, fov: 55, lerp: 7 },
   }[mode];
 
   if (Math.abs(camera.fov - rig.fov) > 0.2) {
@@ -4212,8 +4153,13 @@ function placeCamera(
   boomDir.set(wantedX - lookAt.x, wantedY - lookAt.y, wantedZ - lookAt.z);
   const boomLen = boomDir.length() || 1;
   boomDir.multiplyScalar(1 / boomLen);
-  const clear = boomClear(lookAt.x, lookAt.y, lookAt.z, boomDir.x, boomDir.y, boomDir.z, boomLen, colliders);
-  const pulled = Math.max(1.22, Math.min(boomLen, clear));
+  camRay.origin.copy(lookAt);
+  camRay.direction.copy(boomDir);
+  const hit = octree.rayIntersect(camRay);
+  const clear = hit && hit.distance < boomLen
+    ? hit.distance - 0.22
+    : boomClear(lookAt.x, lookAt.y, lookAt.z, boomDir.x, boomDir.y, boomDir.z, boomLen, colliders);
+  const pulled = Math.max(18, Math.min(boomLen, clear));
   camPos.set(lookAt.x + boomDir.x * pulled, lookAt.y + boomDir.y * pulled, lookAt.z + boomDir.z * pulled);
   camPos.y = Math.max(0.56, camPos.y);
 
@@ -4379,10 +4325,10 @@ function speakNpc(actor: Actor, text: string) {
   if (pool.length > 0) {
     const female = pool.filter((voice) => /female|zira|samantha|victoria|susan|moira|google uk english female/i.test(voice.name));
     const male = pool.filter((voice) => /male|david|daniel|alex|fred|rishi|google uk english male/i.test(voice.name));
-    const choice = actor.role === "police" || actor.voice % 2 === 1 ? male : female;
+    const choice = actor.civic === "child" ? female : actor.role === "police" ? male : actor.voice % 2 === 0 ? female : male;
     utter.voice = choice[actor.voice % Math.max(choice.length, 1)] ?? pool[actor.voice % pool.length];
   }
-  utter.pitch = actor.role === "police" ? 0.8 : actor.voice % 2 === 0 ? 1.12 : 0.9;
+  utter.pitch = actor.civic === "child" ? 1.38 : actor.civic === "elder" ? 0.72 : actor.role === "police" ? 0.8 : actor.voice % 2 === 0 ? 1.12 : 0.9;
   utter.rate = 0.96;
   utter.volume = 1;
   synth.cancel();

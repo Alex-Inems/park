@@ -35,6 +35,8 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
       <head>
         <link rel="preload" href="/models/chars/m_party.glb" as="fetch" crossOrigin="anonymous" />
         <link rel="preload" href="/models/chars/f_party.glb" as="fetch" crossOrigin="anonymous" />
+        <link rel="preload" href="/models/chars/m_casual.glb" as="fetch" crossOrigin="anonymous" />
+        <link rel="preload" href="/models/chars/f_casual.glb" as="fetch" crossOrigin="anonymous" />
       </head>
       <body className="min-h-full flex flex-col">{children}</body>
     </html>
