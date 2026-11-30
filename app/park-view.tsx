@@ -6,6 +6,7 @@ import { CharacterStudio } from "./character-studio";
 import { connectRelay, PARK_ROOM, type NetPlayer, type NetState } from "./net";
 import { ALL_BODIES, GUY_BODIES, padLook as fitLook, retargetClips, rigIndexFromCodes } from "./chars";
 import { CLOTHES, HAIRS, SKINS, lookFromCodes, prepareCharacter, styleMaterial, type Look } from "./look";
+import { rememberPlayer, syncPlayer } from "./player-sync";
 import {
   applyMove,
   buildWorldOctree,
@@ -225,6 +226,7 @@ function saveStash(cash: number, items: BagItem[]) {
   } catch {
     /* ignore */
   }
+  syncPlayer({ event: "sync", cash, items });
 }
 
 export default function ParkView() {
@@ -385,6 +387,7 @@ export default function ParkView() {
           } catch {
             /* ignore */
           }
+          rememberPlayer(name, look);
           setSession({ name, room: PARK_ROOM, look });
         }}
       />

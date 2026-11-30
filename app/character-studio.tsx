@@ -22,6 +22,7 @@ import {
   saveLookCodes,
   styleMaterial,
 } from "./look";
+import { loadRemotePlayer, rememberPlayer, savedLocalName, syncPlayer } from "./player-sync";
 
 const NAME_KEY = "hangout-name";
 
@@ -43,13 +44,40 @@ export function CharacterStudio({ onEnter }: StudioProps) {
   const previewRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    try {
-      const saved = window.localStorage.getItem(NAME_KEY)?.trim().slice(0, 16) ?? "";
-      if (saved) setName(saved);
-    } catch {
-      /* ignore */
-    }
-    setLook(readLookCodes());
+    const localLook = readLookCodes();
+    const localName = savedLocalName();
+    if (localName) setName(localName);
+    setLook(localLook);
+    rememberPlayer(localName, localLook);
+    void loadRemotePlayer().then((remote) => {
+      if (!remote) return;
+      if (!localName && remote.name) {
+        setName(remote.name);
+        try {
+          window.localStorage.setItem(NAME_KEY, remote.name);
+        } catch {
+          /* ignore */
+        }
+      }
+      const remoteLook = Array.isArray(remote.look) ? remote.look : null;
+      const localIsDefault = localLook.every((value, index) => value === [2, 0, 0, 0, 0][index]);
+      if (remoteLook && localIsDefault) {
+        const next = padLook(remoteLook);
+        setLook(next);
+        saveLookCodes(next);
+        rememberPlayer(remote.name || localName, next);
+      }
+      try {
+        const raw = window.localStorage.getItem("hangout-stash");
+        const localStash = raw ? JSON.parse(raw) : null;
+        const empty = !localStash || (!localStash.cash && !(localStash.items && localStash.items.length));
+        if (empty && (remote.cash || (Array.isArray(remote.items) && remote.items.length))) {
+          window.localStorage.setItem("hangout-stash", JSON.stringify({ cash: remote.cash ?? 0, items: remote.items ?? [] }));
+        }
+      } catch {
+        /* ignore */
+      }
+    });
   }, []);
 
   useEffect(() => {
@@ -252,8 +280,10 @@ export function CharacterStudio({ onEnter }: StudioProps) {
   const setCode = (slot: number, value: number) => {
     const next = padLook(look);
     next[slot] = value;
-    setLook(padLook(next));
-    saveLookCodes(next);
+    const fitted = padLook(next);
+    setLook(fitted);
+    saveLookCodes(fitted);
+    syncPlayer({ event: "look", name, look: fitted });
   };
   const pickBody = (gender: number, body: number) => {
     const next = padLook(look);
@@ -261,11 +291,12 @@ export function CharacterStudio({ onEnter }: StudioProps) {
     next[4] = body;
     setLook(next);
     saveLookCodes(next);
+    syncPlayer({ event: "look", name, look: next });
   };
 
   if (step === "login") {
     return (
-      <div className="absolute inset-0 z-30 grid place-items-center bg-[#b7e3f7] px-4 text-[#1e3328]">
+      <div className="absolute inset-0 z-30 grid place-items-center bg-[#b7e3f7] px-4 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] text-[#1e3328]">
         <form
           className="w-full max-w-sm rounded-3xl bg-white/92 p-6 shadow-sm"
           onSubmit={(event) => {
@@ -277,6 +308,7 @@ export function CharacterStudio({ onEnter }: StudioProps) {
             } catch {
               /* ignore */
             }
+            syncPlayer({ event: "login", name: next, look });
             setStep("look");
           }}
         >
@@ -310,11 +342,11 @@ export function CharacterStudio({ onEnter }: StudioProps) {
     <div className="absolute inset-0 z-30 flex flex-col bg-[#b7e3f7] text-[#1e3328] md:flex-row">
       <div className="relative min-h-[42vh] flex-1 md:min-h-full">
         <div ref={previewRef} className="absolute inset-0" />
-        <p className="pointer-events-none absolute bottom-3 left-3 right-3 text-sm font-semibold text-[#1e3328]/80">
+        <p className="pointer-events-none absolute bottom-[max(0.75rem,env(safe-area-inset-bottom))] left-[max(0.75rem,env(safe-area-inset-left))] right-[max(0.75rem,env(safe-area-inset-right))] text-sm font-semibold text-[#1e3328]/80">
           Drag to turn · scroll to zoom · right-drag to move
         </p>
       </div>
-      <div className="max-h-[58vh] overflow-y-auto p-4 md:max-h-none md:w-[22rem] md:p-6">
+      <div className="max-h-[58vh] overflow-y-auto p-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-[max(1rem,env(safe-area-inset-top))] md:max-h-none md:w-[22rem] md:p-6 md:pt-[max(1.5rem,env(safe-area-inset-top))] md:pb-[max(1.5rem,env(safe-area-inset-bottom))]">
         <p className="text-sm font-semibold tracking-wide uppercase opacity-70">After login</p>
         <h2 className="mt-1 text-2xl font-semibold">Character</h2>
         <p className="mt-2 text-sm leading-snug opacity-80">Pick a person, then tweak the colors. Drag the preview to look around.</p>
@@ -336,6 +368,7 @@ export function CharacterStudio({ onEnter }: StudioProps) {
           onClick={() => {
             const next = padLook(look);
             saveLookCodes(next);
+            syncPlayer({ event: "enter", name, look: next });
             onEnter(name, next);
           }}
         >
