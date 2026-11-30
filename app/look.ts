@@ -3,12 +3,15 @@ import {
   BufferGeometry,
   Color,
   MeshPhysicalMaterial,
+  type InterleavedBufferAttribute,
   type Material,
   type Mesh,
   type MeshStandardMaterial,
   type Object3D,
   type SkinnedMesh,
 } from "three";
+
+type GeomAttr = BufferAttribute | InterleavedBufferAttribute;
 
 export type Look = {
   skin: number;
@@ -199,14 +202,10 @@ export function styleMaterial(material: Material, meshName: string, look: Look) 
   return next;
 }
 
-function rawComponent(attr: BufferAttribute, index: number, k: number) {
-  const interleaved = attr as BufferAttribute & {
-    isInterleavedBufferAttribute?: boolean;
-    data?: { array: ArrayLike<number>; stride: number };
-    offset?: number;
-  };
-  if (interleaved.isInterleavedBufferAttribute && interleaved.data) {
-    return interleaved.data.array[index * interleaved.data.stride + (interleaved.offset ?? 0) + k] ?? 0;
+function rawComponent(attr: GeomAttr, index: number, k: number) {
+  const interleaved = attr as InterleavedBufferAttribute;
+  if (interleaved.isInterleavedBufferAttribute) {
+    return interleaved.data.array[index * interleaved.data.stride + interleaved.offset + k] ?? 0;
   }
   return attr.array[index * attr.itemSize + k] ?? 0;
 }
@@ -235,6 +234,7 @@ function smoothSkinnedGeometry(geometry: BufferGeometry) {
     remap[i] = unique;
     for (const name of names) {
       const attr = src.getAttribute(name);
+      if (!attr) continue;
       for (let k = 0; k < attr.itemSize; k += 1) {
         values[name].push(rawComponent(attr, i, k));
       }
@@ -247,6 +247,7 @@ function smoothSkinnedGeometry(geometry: BufferGeometry) {
   const out = new BufferGeometry();
   for (const name of names) {
     const attr = src.getAttribute(name);
+    if (!attr) continue;
     const ArrayCtor = attr.array.constructor as new (data: number[]) => Float32Array;
     out.setAttribute(name, new BufferAttribute(new ArrayCtor(values[name]), attr.itemSize, attr.normalized));
   }
