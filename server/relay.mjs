@@ -7,10 +7,14 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { WebSocketServer } from "ws";
 
-const roomCap = Number(process.env.ROOM_CAP || 32);
+const roomCap = Number(process.env.ROOM_CAP || 1000);
 const tickMs = Number(process.env.TICK_MS || 100);
-const maxPayload = 2048;
+const viewRange = Number(process.env.VIEW_RANGE || 90);
+const viewCap = Number(process.env.VIEW_CAP || 80);
+const parkBound = Number(process.env.PARK_BOUND || 900);
+const maxPayload = 8192;
 const DEFAULT_ROOM = "hangout";
+const viewRange2 = viewRange * viewRange;
 
 /** @type {Map<string, Map<string, Client>>} */
 const rooms = new Map();
@@ -29,19 +33,39 @@ let online = 0;
  * @property {boolean} dirty
  * @property {boolean} alive
  * @property {number} lastChat
+ * @property {Set<string>} seen
  * @property {import("ws").WebSocket} socket
  */
 
-const pickRoom = (wanted) => {
-  const base = wanted || DEFAULT_ROOM;
-  const existing = rooms.get(base);
-  if (!existing || existing.size < roomCap) return base;
-  for (let i = 2; i < 10_000; i += 1) {
-    const name = `${base}-${i}`;
-    const room = rooms.get(name);
-    if (!room || room.size < roomCap) return name;
+const parkRoom = (wanted) => {
+  const name = String(wanted ?? "").slice(0, 32).replace(/[^\w-]/g, "");
+  return name || DEFAULT_ROOM;
+};
+
+const dist2 = (a, b) => {
+  const dx = a.state[0] - b.state[0];
+  const dz = a.state[1] - b.state[1];
+  return dx * dx + dz * dz;
+};
+
+const snapshot = (member) => ({
+  id: member.id,
+  name: member.name,
+  look: member.look,
+  d: member.state,
+});
+
+const nearby = (room, viewer) => {
+  const inRange = [];
+  for (const member of room.values()) {
+    if (member === viewer) continue;
+    const d = dist2(viewer, member);
+    if (d > viewRange2) continue;
+    inRange.push({ member, d });
   }
-  return `${base}-${Date.now()}`;
+  if (inRange.length <= viewCap) return inRange.map((entry) => entry.member);
+  inRange.sort((a, b) => a.d - b.d);
+  return inRange.slice(0, viewCap).map((entry) => entry.member);
 };
 
 const send = (socket, payload) => {
@@ -75,8 +99,8 @@ const cleanChat = (value) =>
 const cleanState = (value) => {
   if (!Array.isArray(value) || value.length < 5) return null;
   const out = value.slice(0, 5).map((entry) => (Number.isFinite(entry) ? entry : 0));
-  out[0] = Math.max(-20, Math.min(20, out[0]));
-  out[1] = Math.max(-20, Math.min(20, out[1]));
+  out[0] = Math.max(-parkBound, Math.min(parkBound, out[0]));
+  out[1] = Math.max(-parkBound, Math.min(parkBound, out[1]));
   out[3] = Math.max(0, Math.min(3, Math.trunc(out[3])));
   out[4] = out[4] ? 1 : 0;
   return out;
@@ -100,7 +124,17 @@ const bindSocket = (wss) => {
       if (!message || typeof message !== "object") return;
 
       if (message.t === "join" && !client) {
-        const roomName = pickRoom(String(message.room ?? "").slice(0, 32));
+        const roomName = parkRoom(message.room);
+        let room = rooms.get(roomName);
+        if (!room) {
+          room = new Map();
+          rooms.set(roomName, room);
+        }
+        if (room.size >= roomCap) {
+          send(socket, JSON.stringify({ t: "full", n: room.size }));
+          socket.close();
+          return;
+        }
         const id = `p${nextId}`;
         nextId += 1;
         client = {
@@ -112,28 +146,24 @@ const bindSocket = (wss) => {
           dirty: false,
           alive: true,
           lastChat: 0,
+          seen: new Set(),
           socket,
         };
-        let room = rooms.get(roomName);
-        if (!room) {
-          room = new Map();
-          rooms.set(roomName, room);
-        }
-        const others = [...room.values()].map((member) => ({
-          id: member.id,
-          name: member.name,
-          look: member.look,
-          d: member.state,
-        }));
+        const others = nearby(room, client);
+        for (const member of others) client.seen.add(member.id);
         room.set(id, client);
         members.set(socket, client);
         online += 1;
-        send(socket, JSON.stringify({ t: "welcome", id, room: roomName, players: others }));
-        broadcast(
-          room,
-          JSON.stringify({ t: "join", p: { id, name: client.name, look: client.look, d: client.state } }),
-          client,
-        );
+        send(socket, JSON.stringify({ t: "welcome", id, room: roomName, n: room.size, players: others.map(snapshot) }));
+        for (const member of room.values()) {
+          if (member === client) continue;
+          if (client.seen.has(member.id)) {
+            member.seen.add(id);
+            send(member.socket, JSON.stringify({ t: "join", p: snapshot(client), n: room.size }));
+          } else {
+            send(member.socket, JSON.stringify({ t: "n", n: room.size }));
+          }
+        }
         return;
       }
 
@@ -154,7 +184,7 @@ const bindSocket = (wss) => {
         client.lastChat = now;
         const room = rooms.get(client.room);
         if (!room) return;
-        broadcast(room, JSON.stringify({ t: "c", id: client.id, name: client.name, m: text }));
+        broadcast(room, JSON.stringify({ t: "c", id: client.id, name: client.name, m: text, n: room.size }));
       }
     });
 
@@ -165,7 +195,7 @@ const bindSocket = (wss) => {
         room.delete(client.id);
         online -= 1;
         if (room.size === 0) rooms.delete(client.room);
-        else broadcast(room, JSON.stringify({ t: "leave", id: client.id }));
+        else broadcast(room, JSON.stringify({ t: "leave", id: client.id, n: room.size }));
       }
       members.delete(socket);
       client = null;
@@ -176,14 +206,27 @@ const bindSocket = (wss) => {
 
   setInterval(() => {
     for (const room of rooms.values()) {
-      const updates = [];
-      for (const member of room.values()) {
-        if (!member.dirty) continue;
-        member.dirty = false;
-        updates.push([member.id, ...member.state]);
+      const n = room.size;
+      for (const viewer of room.values()) {
+        const near = nearby(room, viewer);
+        const nearIds = new Set();
+        const updates = [];
+        for (const member of near) {
+          nearIds.add(member.id);
+          if (member.dirty) updates.push([member.id, ...member.state]);
+          if (!viewer.seen.has(member.id)) {
+            viewer.seen.add(member.id);
+            send(viewer.socket, JSON.stringify({ t: "join", p: snapshot(member), n }));
+          }
+        }
+        for (const id of viewer.seen) {
+          if (nearIds.has(id)) continue;
+          viewer.seen.delete(id);
+          send(viewer.socket, JSON.stringify({ t: "leave", id, n }));
+        }
+        if (updates.length > 0) send(viewer.socket, JSON.stringify({ t: "u", u: updates, n }));
       }
-      if (updates.length === 0) continue;
-      broadcast(room, JSON.stringify({ t: "u", u: updates, n: room.size }));
+      for (const member of room.values()) member.dirty = false;
     }
   }, tickMs);
 
@@ -206,7 +249,7 @@ const bindSocket = (wss) => {
  */
 export function attachRelay(httpServer, options = {}) {
   const allowed = new Set(options.paths ?? ["/relay"]);
-  const wss = new WebSocketServer({ noServer: true, maxPayload });
+  const wss = new WebSocketServer({ noServer: true, maxPayload, perMessageDeflate: false });
   httpServer.on("upgrade", (req, socket, head) => {
     const pathname = (req.url ?? "/").split("?")[0];
     if (!allowed.has(pathname)) return;
@@ -219,7 +262,7 @@ export function attachRelay(httpServer, options = {}) {
 }
 
 export function healthPayload() {
-  return { ok: true, online, rooms: rooms.size };
+  return { ok: true, online, rooms: rooms.size, cap: roomCap, park: DEFAULT_ROOM };
 }
 
 export function startStandalone(port = Number(process.env.RELAY_PORT || 3001)) {
@@ -234,7 +277,7 @@ export function startStandalone(port = Number(process.env.RELAY_PORT || 3001)) {
   });
   attachRelay(server, { paths: ["/", "/relay"] });
   server.listen(port, () => {
-    console.log(`relay listening on ${port} (rooms of ${roomCap}, ${tickMs}ms ticks)`);
+    console.log(`relay listening on ${port} (1 park, ${roomCap} people, ${tickMs}ms ticks)`);
   });
   return server;
 }

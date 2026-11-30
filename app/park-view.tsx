@@ -467,6 +467,9 @@ export default function ParkView() {
                 <li key={person.id}>{person.name}</li>
               ))}
               {people.length === 0 && <li className="text-xs opacity-70">Anyone who opens this site walks in here.</li>}
+              {online.count > people.length + 1 && (
+                <li className="text-xs opacity-70">{online.count - people.length - 1} more around the park</li>
+              )}
               {parkUrl && <li className="text-xs break-all opacity-70">{parkUrl}</li>}
             </ul>
           )}
@@ -1147,8 +1150,9 @@ async function mountPark(
   const seed = Math.floor(Math.random() * 1_000_000);
   const myLook = fitLook(session.look);
   const player = spawnActor(THREE, rigs[rigIndexFromCodes(myLook)] ?? rigs[0], clone, characterDisposables, lookFromCodes(myLook), false);
-  const lane = (seed % 5) - 2;
-  player.group.position.set(lane * 0.72, player.group.position.y, 16.2 + (seed % 3) * 0.18);
+  const col = seed % 16;
+  const row = Math.floor(seed / 16) % 8;
+  player.group.position.set((col - 7.5) * 0.9, player.group.position.y, 14.8 + row * 1.05);
   attachTalkBubble(THREE, player, characterDisposables);
   scene.add(player.group);
   cast.push(player);
@@ -1194,7 +1198,7 @@ async function mountPark(
   let netStatus: "connecting" | "online" | "offline" = "connecting";
   const pushOnline = () => bridge.setOnline({ status: netStatus, count: onlineCount, room: roomName });
   const addRemote = (info: NetPlayer) => {
-    if (remotes.has(info.id) || remotes.size >= 32) return;
+    if (remotes.has(info.id) || remotes.size >= 80) return;
     const codes = fitLook(info.look);
     const actor = spawnActor(THREE, rigs[rigIndexFromCodes(codes)] ?? rigs[0], clone, characterDisposables, lookFromCodes(codes), false);
     actor.role = "player";
@@ -1251,36 +1255,48 @@ async function mountPark(
       }
       pushOnline();
     },
-    onWelcome: (self, room, players) => {
+    onWelcome: (self, room, players, count) => {
       clearRemotes();
       selfId = self;
       roomName = room;
       for (const info of players) addRemote(info);
-      onlineCount = players.length + 1;
+      onlineCount = Math.max(1, count);
       pushOnline();
       listPeople();
       bridge.pushChat({
         from: "",
         system: true,
-        text: players.length === 0
+        text: count <= 1
           ? "You're in the park. Anyone who opens this site walks in here."
-          : `You're in the park with ${players.length} ${players.length === 1 ? "person" : "people"}.`,
+          : `You're in the park with ${count - 1} ${count === 2 ? "person" : "people"}.`,
       });
     },
-    onJoin: (info) => {
+    onJoin: (info, count) => {
       addRemote(info);
-      onlineCount = remotes.size + 1;
+      if (count > 0) onlineCount = count;
+      else onlineCount = remotes.size + 1;
       pushOnline();
       listPeople();
       bridge.pushChat({ from: "", system: true, text: `${info.name || "Someone"} walked in.` });
     },
-    onLeave: (id) => {
-      const leaving = remotes.get(id)?.name ?? "Someone";
+    onLeave: (id, count) => {
+      const known = remotes.get(id);
+      const leaving = known?.name ?? "Someone";
       removeRemote(id);
-      onlineCount = remotes.size + 1;
+      if (count > 0) onlineCount = count;
+      else onlineCount = remotes.size + 1;
       pushOnline();
       listPeople();
-      bridge.pushChat({ from: "", system: true, text: `${leaving} headed out.` });
+      if (known) bridge.pushChat({ from: "", system: true, text: `${leaving} headed out.` });
+    },
+    onFull: (count) => {
+      onlineCount = count;
+      pushOnline();
+      bridge.pushChat({
+        from: "",
+        system: true,
+        text: "The park is full right now. Try again in a moment.",
+      });
     },
     onChat: (message) => {
       if (message.id === selfId) return;

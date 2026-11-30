@@ -14,12 +14,13 @@ export type NetChat = {
 };
 
 type Handlers = {
-  onWelcome: (self: string, room: string, players: NetPlayer[]) => void;
-  onJoin: (player: NetPlayer) => void;
-  onLeave: (id: string) => void;
+  onWelcome: (self: string, room: string, players: NetPlayer[], count: number) => void;
+  onJoin: (player: NetPlayer, count: number) => void;
+  onLeave: (id: string, count: number) => void;
   onUpdate: (updates: Array<[string, ...NetState]>, count: number) => void;
   onChat: (chat: NetChat) => void;
   onStatus: (status: "connecting" | "online" | "offline") => void;
+  onFull?: (count: number) => void;
 };
 
 export const PARK_ROOM = "hangout";
@@ -84,11 +85,17 @@ export function connectRelay(
       }
       if (message.t === "welcome") {
         handlers.onStatus("online");
-        handlers.onWelcome(String(message.id), String(message.room), (message.players as NetPlayer[]) ?? []);
+        const players = (message.players as NetPlayer[]) ?? [];
+        handlers.onWelcome(String(message.id), String(message.room), players, Number(message.n ?? players.length + 1));
       } else if (message.t === "join") {
-        handlers.onJoin(message.p as NetPlayer);
+        handlers.onJoin(message.p as NetPlayer, Number(message.n ?? 0));
       } else if (message.t === "leave") {
-        handlers.onLeave(String(message.id));
+        handlers.onLeave(String(message.id), Number(message.n ?? 0));
+      } else if (message.t === "n") {
+        handlers.onUpdate([], Number(message.n ?? 0));
+      } else if (message.t === "full") {
+        handlers.onStatus("offline");
+        handlers.onFull?.(Number(message.n ?? 0));
       } else if (message.t === "u") {
         handlers.onUpdate((message.u as Array<[string, ...NetState]>) ?? [], Number(message.n ?? 0));
       } else if (message.t === "c") {
