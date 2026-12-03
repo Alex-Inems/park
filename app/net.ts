@@ -73,7 +73,7 @@ export function connectRelay(
     socket = ws;
     ws.onopen = () => {
       attempt = 0;
-      ws.send(JSON.stringify({ t: "join", room, name, look, d: pending }));
+      ws.send(JSON.stringify({ t: "join", room: room || PARK_ROOM, name, look, d: pending }));
       lastSent = JSON.stringify(pending);
     };
     ws.onmessage = (event) => {
@@ -86,7 +86,7 @@ export function connectRelay(
       if (message.t === "welcome") {
         handlers.onStatus("online");
         const players = (message.players as NetPlayer[]) ?? [];
-        handlers.onWelcome(String(message.id), String(message.room), players, Number(message.n ?? players.length + 1));
+        handlers.onWelcome(String(message.id), String(message.room || PARK_ROOM), players, Number(message.n ?? players.length + 1));
       } else if (message.t === "join") {
         handlers.onJoin(message.p as NetPlayer, Number(message.n ?? 0));
       } else if (message.t === "leave") {

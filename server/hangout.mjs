@@ -12,7 +12,7 @@ if (!dev && !process.env.NODE_ENV) process.env.NODE_ENV = "production";
 
 const port = Number(process.env.PORT || 3000);
 const lan = lanAddress();
-const hostname = lan || "localhost";
+const hostname = "localhost";
 let publicUrl = null;
 
 let handle = (req, res) => {

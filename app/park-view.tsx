@@ -312,14 +312,7 @@ export default function ParkView() {
   }, [chat]);
 
   useEffect(() => {
-    void fetch("/health")
-      .then((response) => response.json())
-      .then((info: { public?: string | null; lan?: string | null }) => {
-        setParkUrl(info.public || info.lan || window.location.origin);
-      })
-      .catch(() => {
-        setParkUrl(window.location.origin);
-      });
+    setParkUrl(window.location.origin);
   }, []);
 
   useEffect(() => {

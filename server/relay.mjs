@@ -9,7 +9,7 @@ import { WebSocketServer } from "ws";
 
 const roomCap = Number(process.env.ROOM_CAP || 1000);
 const tickMs = Number(process.env.TICK_MS || 100);
-const viewRange = Number(process.env.VIEW_RANGE || 90);
+const viewRange = Number(process.env.VIEW_RANGE || 2000);
 const viewCap = Number(process.env.VIEW_CAP || 80);
 const parkBound = Number(process.env.PARK_BOUND || 900);
 const maxPayload = 8192;
@@ -149,20 +149,15 @@ const bindSocket = (wss) => {
           seen: new Set(),
           socket,
         };
-        const others = nearby(room, client);
+        const others = [...room.values()];
         for (const member of others) client.seen.add(member.id);
         room.set(id, client);
         members.set(socket, client);
         online += 1;
         send(socket, JSON.stringify({ t: "welcome", id, room: roomName, n: room.size, players: others.map(snapshot) }));
-        for (const member of room.values()) {
-          if (member === client) continue;
-          if (client.seen.has(member.id)) {
-            member.seen.add(id);
-            send(member.socket, JSON.stringify({ t: "join", p: snapshot(client), n: room.size }));
-          } else {
-            send(member.socket, JSON.stringify({ t: "n", n: room.size }));
-          }
+        for (const member of others) {
+          member.seen.add(id);
+          send(member.socket, JSON.stringify({ t: "join", p: snapshot(client), n: room.size }));
         }
         return;
       }
@@ -250,12 +245,17 @@ const bindSocket = (wss) => {
 export function attachRelay(httpServer, options = {}) {
   const allowed = new Set(options.paths ?? ["/relay"]);
   const wss = new WebSocketServer({ noServer: true, maxPayload, perMessageDeflate: false });
+  const existing = httpServer.listeners("upgrade").slice();
+  httpServer.removeAllListeners("upgrade");
   httpServer.on("upgrade", (req, socket, head) => {
     const pathname = (req.url ?? "/").split("?")[0];
-    if (!allowed.has(pathname)) return;
-    wss.handleUpgrade(req, socket, head, (ws) => {
-      wss.emit("connection", ws, req);
-    });
+    if (allowed.has(pathname)) {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit("connection", ws, req);
+      });
+      return;
+    }
+    for (const listener of existing) listener.call(httpServer, req, socket, head);
   });
   bindSocket(wss);
   return wss;
